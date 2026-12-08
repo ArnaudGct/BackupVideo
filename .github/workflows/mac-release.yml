@@ -1,0 +1,28 @@
+name: Distribution macOS
+on:
+  release:
+    types: [published, edited, unpublished, deleted, released]
+  workflow_dispatch:
+  schedule:
+    - cron: '37 */6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: backupvideo-release-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: Scripts
+      - name: Synchroniser la dernière version de BackupVideo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BACKUPVIDEO_PUBLISH_KEY: ${{ secrets.BACKUPVIDEO_PUBLISH_KEY }}
+        run: bash Scripts/mirror-release.sh
