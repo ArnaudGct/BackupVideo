@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 enum CollisionResolution {
     case replace
@@ -8,16 +9,30 @@ enum CollisionResolution {
     case skip
 }
 
-enum CollisionType {
-    case normal
-    case perfectlyIdentical
-}
-
 @MainActor
 @Observable
 class BackupViewModel {
-    var config = BackupConfiguration()
-    var projects: [VideoProject] = []
+    private var isRestoringConfiguration = false
+
+    var config = BackupConfiguration() {
+        didSet {
+            guard !isRestoringConfiguration else { return }
+            persistGlobalConfigurationMetadata()
+        }
+    }
+    var gentleDiskMode: Bool = (UserDefaults.standard.object(forKey: "gentleDiskMode") as? Bool ?? true) {
+        didSet { UserDefaults.standard.set(gentleDiskMode, forKey: "gentleDiskMode") }
+    }
+    var scanInProgress = false
+    var scanSummary = ""
+    var scanIssues: [String] = []
+    var lastAuditedURL: URL?
+    var archiveAuditMessage = ""
+    var showArchiveAudit = false
+    private var activeIOLimit: Int64?
+    var projects: [VideoProject] = [] {
+        didSet { ProjectStateStore.shared.save(projects) }
+    }
     var progress = BackupProgress()
 
     var customBackupCategories: [CustomBackupCategory] = [] {
@@ -97,10 +112,25 @@ class BackupViewModel {
     }
 
     init() {
+        // Do not persist the empty default paths before restoreBookmarks has read
+        // the existing preferences (especially when a disk is offline).
+        isRestoringConfiguration = true
+        defer { isRestoringConfiguration = false }
+        config.deleteOriginalProject = UserDefaults.standard.bool(forKey: "deleteOriginalProject")
+
+        let unifiedFoldersMigrationKey = "unifiedFolderBackupModelInitialized"
+        if !UserDefaults.standard.bool(forKey: unifiedFoldersMigrationKey) {
+            // Conserve le comportement exact de l'ancien couple « type + activée ».
+            enableRushBackup = rushFolderIsBackup && enableRushBackup
+            enableRendersBackup = rendersFolderIsBackup && enableRendersBackup
+            rushFolderIsBackup = true
+            rendersFolderIsBackup = true
+            UserDefaults.standard.set(true, forKey: unifiedFoldersMigrationKey)
+        }
+
         let migrationKey = "dynamicArchiveExclusionsInitialized"
         if !UserDefaults.standard.bool(forKey: migrationKey) {
-            deleteRushsInArchive = false
-            deleteRendersInArchive = false
+            // Missing keys already default to false; never reset an explicit choice.
             UserDefaults.standard.set(true, forKey: migrationKey)
         }
     }
@@ -112,75 +142,181 @@ class BackupViewModel {
     var showReportDialog: Bool = false
     
     private var backupTask: Task<Void, Never>?
+    private var scanTask: Task<Void, Never>?
+    private var scanGeneration = 0
     
+    private var pauseCheckpoint: @Sendable () async throws -> Void {
+        { [weak self] in
+            while await self?.acknowledgePause() == true {
+                try Task.checkCancellation()
+                try await Task.sleep(nanoseconds: 150_000_000)
+            }
+            try Task.checkCancellation()
+        }
+    }
+
+    private var displayStatus: @Sendable (BackupTransferStatus) -> Void {
+        { [weak self] value in Task { @MainActor in
+            guard let self, self.progress.isRunning else { return }
+            self.handleTransferStatus(value)
+        } }
+    }
+
+    func setAllSelected(_ selected: Bool) {
+        projects = projects.map { project in
+            var result = project
+            result.isSelected = selected
+            return result
+        }
+    }
+
+    func measureProject(_ project: VideoProject) {
+        guard !progress.isRunning, !scanInProgress else { return }
+        scanInProgress = true
+        scanGeneration += 1
+        let generation = scanGeneration
+        scanTask = Task(priority: .utility) {
+            defer { if generation == scanGeneration { scanInProgress = false } }
+            do {
+                let bytes = try await fileManagerService.measuredSize(at: project.url)
+                if generation == scanGeneration, let index = projects.firstIndex(where: { $0.id == project.id }) {
+                    projects[index].totalSize = bytes
+                }
+            } catch { if !Task.isCancelled { scanIssues.append(error.localizedDescription) } }
+        }
+    }
+
+    func exportManifest() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.message = "Choisissez l’archive dont vous souhaitez emporter le manifeste."
+        guard panel.runModal() == .OK, let archive = panel.url else { return }
+        exportManifest(for: archive)
+    }
+
+    func exportManifest(for archive: URL) {
+        let save = NSSavePanel()
+        save.nameFieldStringValue = archive.lastPathComponent + ".manifest.json"
+        guard save.runModal() == .OK, let target = save.url else { return }
+        do {
+            let transaction = try ArchiveTransaction(archive, readOnly: true)
+            try withExtendedLifetime(transaction) {
+                let root = BackupPaths.canonicalURL(archive).pathComponents
+                let output = BackupPaths.canonicalURL(target).pathComponents
+                guard !output.starts(with: root), !output.starts(with: transaction.state.pathComponents) else {
+                    throw BackupIssue("Enregistrer le manifeste à côté de l’archive.")
+                }
+                try Data(contentsOf: transaction.manifest).write(to: target, options: .atomic)
+            }
+        } catch { errorMessage = error.localizedDescription; showErrorAlert = true }
+    }
+
+    func verifyExistingArchive() {
+        guard !progress.isRunning, !scanInProgress else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.message = "Choisissez le dossier archivé ou le fichier sauvegardé."
+        guard panel.runModal() == .OK, let archive = panel.url else { return }
+        verifyArchive(at: archive)
+    }
+
+    func verifyArchive(at archive: URL) {
+        guard !progress.isRunning, !scanInProgress else { return }
+        var portable: URL?
+        if !FileManager.default.fileExists(atPath: ArchiveTransaction.stateURL(for: archive).path) {
+            let picker = NSOpenPanel()
+            picker.showsHiddenFiles = true
+            picker.allowedContentTypes = [.json]
+            picker.message = "Sélectionnez le manifeste JSON associé à cette archive déplacée."
+            guard picker.runModal() == .OK, let url = picker.url else { return }
+            portable = url
+        }
+        progress = BackupProgress()
+        progress.isRunning = true
+        progress.operationStatus = "Vérification"
+        progress.currentDestination = archive
+        progress.currentItemName = archive.lastPathComponent
+        let rate: Int64? = gentleDiskMode ? 80 * 1_048_576 : nil
+        backupTask = Task {
+            defer { progress.isRunning = false; backupTask = nil }
+            do {
+                let receipt = try await fileManagerService.verifyArchive(at: archive, receiptURL: portable, rate: rate, checkPause: pauseCheckpoint, status: displayStatus)
+                archiveAuditMessage = "\(receipt.items.count) éléments contrôlés depuis l’archive. \(receipt.reservations) réserve(s), \(receipt.exclusions.count) exclusion(s)."
+                if receipt.accessGrantObserved {
+                    archiveAuditMessage += " macOS a ajouté une autorisation d’accès au dossier depuis sa sélection dans le Finder. Les autres métadonnées et les contenus ont été contrôlés."
+                }
+            } catch is CancellationError { archiveAuditMessage = "Contrôle interrompu." }
+            catch { archiveAuditMessage = "Contrôle incomplet. " + error.localizedDescription }
+            lastAuditedURL = archive
+            showArchiveAudit = true
+        }
+    }
+
+
+    private func acknowledgePause() -> Bool {
+        if progress.isPaused && !progress.pauseAcknowledged { progress.pauseAcknowledged = true }
+        return progress.isPaused
+    }
+
     func pauseBackup() {
         progress.isPaused = true
     }
     
     func resumeBackup() {
+        progress.pauseAcknowledged = false
         progress.isPaused = false
     }
     
     func stopBackup() {
         progress.isStopped = true
+        progress.pauseAcknowledged = false
         progress.isPaused = false
         backupTask?.cancel()
+        resolveCollision(.skip)
     }
     
     var showCollisionDialog: Bool = false
     var collisionMessage: String = ""
-    var collisionType: CollisionType = .normal
     var collisionResolutionContinuation: CheckedContinuation<CollisionResolution, Never>?
     
     var showErrorAlert: Bool = false
     var errorMessage: String = ""
     
-    var requiresConfirmation: Bool {
-        let selected = projects.filter { $0.isSelected }
-        if config.deleteOriginalProject && !selected.isEmpty { return true }
-        
-        for project in selected {
-            let settings = project.customSettings ?? globalSettings
-            if settings.enableProjectsBackup && !settings.projectsDestinationURLs.isEmpty {
-                if !archiveExclusions(for: settings).isEmpty {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     var confirmationMessage: String {
-        var items: [String] = []
-        let selected = projects.filter { $0.isSelected }
-        var excludedNames = Set<String>()
-        for project in selected {
+        projects.filter(\.isSelected).map { project in
             let settings = project.customSettings ?? globalSettings
-            guard settings.enableProjectsBackup, !settings.projectsDestinationURLs.isEmpty else { continue }
-            archiveExclusions(for: settings).forEach { excludedNames.insert($0.name) }
-        }
-        for name in excludedNames.sorted() {
-            items.append("- La sauvegarde « \(name) » sera exclue de l’archive")
-        }
-        if config.deleteOriginalProject {
-            items.append("- Les dossiers projets originaux (Une validation finale sera exigée à la fin)")
-        }
-        return items.joined(separator: "\n")
+            do {
+                let plan = try BackupProjectPlan(project: project, settings: settings)
+                var lines = [project.url.lastPathComponent]
+                lines += plan.jobs.map { $0.label + " → " + $0.destination.path }
+                lines += plan.incomplete
+                for exclusion in archiveExclusions(for: settings) where settings.enableProjectsBackup {
+                    let covered = plan.jobs.contains { job in
+                        !job.fullArchive && job.source != project.url &&
+                        (job.label == exclusion.path || exclusion.path.hasPrefix(job.label + "/"))
+                    }
+                    lines.append(exclusion.path + (covered ? " · copie séparée" : " · exclu de toutes les copies intégrales de ce dossier"))
+                }
+                return lines.joined(separator: "\n")
+            } catch { return project.url.lastPathComponent + " · " + error.localizedDescription }
+        }.joined(separator: "\n\n")
     }
 
     private func archiveExclusions(for settings: ProjectSettings) -> [(name: String, path: String)] {
         var exclusions: [(String, String)] = []
-        if settings.showRushBackup && settings.rushFolderIsBackup && settings.deleteRushsInArchive {
+        if settings.showRushBackup && settings.deleteRushsInArchive {
             exclusions.append((displayFolderPath(from: settings.rushFolderName), settings.rushFolderName))
         }
-        if settings.showRendersBackup && settings.rendersFolderIsBackup && settings.deleteRendersInArchive {
+        if settings.showRendersBackup && settings.deleteRendersInArchive {
             let renderPath = settings.useRenderSubfolder && !settings.renderSubfolderName.isEmpty
                 ? settings.renderFolderName + "/" + settings.renderSubfolderName
                 : settings.renderFolderName
             exclusions.append((displayFolderPath(from: renderPath), renderPath))
         }
         exclusions.append(contentsOf: settings.customBackupCategories
-            .filter { $0.isBackup && $0.excludeFromArchive }
+            .filter(\.excludeFromArchive)
             .map { ($0.pathComponents.joined(separator: " / "), $0.relativePath) })
         return exclusions
     }
@@ -218,7 +354,7 @@ class BackupViewModel {
             folderName = "Nouveau dossier \(suffix)"
             suffix += 1
         }
-        customBackupCategories.append(CustomBackupCategory(name: folderName, pathComponents: parentPath + [folderName], isBackup: false))
+        customBackupCategories.append(CustomBackupCategory(name: folderName, pathComponents: parentPath + [folderName], isEnabled: false))
     }
 
     func removeCustomBackupCategory(id: UUID) {
@@ -288,28 +424,44 @@ class BackupViewModel {
         panel.prompt = "Sélectionner"
         
         if panel.runModal() == .OK {
+            if let url = panel.url { BookmarkManager.shared.rememberSelection(url) }
             return panel.url
         }
         return nil
     }
     
     func scanProjects() {
+        guard !progress.isRunning else { return }
+        scanTask?.cancel()
+        scanGeneration += 1
+        let generation = scanGeneration
         let sourceURLs = config.sourceURLs
+        scanInProgress = !sourceURLs.isEmpty
+        scanIssues = []
+        scanSummary = ""
         guard !sourceURLs.isEmpty else {
             projects = []
             return
         }
         
-        Task {
+        scanTask = Task(priority: .utility) {
             let format = await MainActor.run(resultType: ProjectNamingFormat.self, body: { self.namingFormat })
             var newProjects: [VideoProject] = []
+            var omitted = 0
+            var issues: [String] = []
             for sourceURL in sourceURLs {
                 do {
                     _ = BookmarkManager.shared.startAccessing(url: sourceURL)
                     defer { BookmarkManager.shared.stopAccessing(url: sourceURL) }
-                    newProjects.append(contentsOf: try await fileManagerService.scanForProjects(at: sourceURL, format: format))
-                } catch {
+                    try BookmarkManager.shared.validateSelection(sourceURL)
+                    let scan = try await fileManagerService.scanForProjects(at: sourceURL, format: format)
+                    newProjects += scan.projects
+                    omitted += scan.omitted
+                    issues += scan.issues
+                } catch is CancellationError { return }
+                catch {
                     await MainActor.run {
+                        issues.append(sourceURL.path + " · " + error.localizedDescription)
                         self.log("Erreur lors du scan de \(sourceURL.path) : \(error.localizedDescription)", type: .error)
                     }
                 }
@@ -317,15 +469,19 @@ class BackupViewModel {
 
             var seen = Set<URL>()
             newProjects = newProjects.filter { seen.insert($0.url).inserted }
+            guard !Task.isCancelled, generation == scanGeneration, !progress.isRunning else { return }
 
             await MainActor.run {
                 for i in newProjects.indices {
-                    if let existing = self.projects.first(where: { $0.url == newProjects[i].url }) {
-                        newProjects[i].isSelected = existing.isSelected
-                        newProjects[i].customSettings = existing.customSettings
+                    if let persisted = ProjectStateStore.shared.state(for: newProjects[i].url) {
+                        newProjects[i].isSelected = persisted.isSelected
+                        newProjects[i].customSettings = persisted.customSettings
                     }
                 }
                 self.projects = newProjects.sorted { $0.projectName.localizedStandardCompare($1.projectName) == .orderedAscending }
+                self.scanInProgress = false
+                self.scanIssues = issues
+                self.scanSummary = "\(self.projects.count) projets · \(omitted) dossiers hors format · \(issues.count) accès impossibles"
                 self.log("Scanner terminé : \(self.projects.count) projets trouvés dans \(sourceURLs.count) emplacements.", type: .info)
             }
         }
@@ -333,327 +489,164 @@ class BackupViewModel {
     
     func startBackup() {
         let selectedProjects = projects.filter { $0.isSelected }
-        guard config.isValid, !selectedProjects.isEmpty else { return }
+        guard !progress.isRunning, !scanInProgress, config.isValid, !selectedProjects.isEmpty else { return }
+        scanTask?.cancel()
+        scanGeneration += 1
+        verifiedFullArchives.removeAll()
+        showReportDialog = false
+        backupReport = nil
+        archiveAuditMessage = ""
+        lastAuditedURL = nil
+        LoggerService.shared.startSession()
+        let snapshot = selectedProjects.map { $0.customSettings ?? globalSettings }
+        activeIOLimit = gentleDiskMode ? 80 * 1_048_576 : nil
         
         progress.isRunning = true
+        progress.isStopped = false
+        progress.pauseAcknowledged = false
+        progress.isPaused = false
         progress.totalProjects = selectedProjects.count
         progress.completedProjects = 0
+        progress.currentFileProgress = 0
+        progress.copiedBytes = 0
+        progress.totalBytes = 0
+        progress.writtenFiles = nil
+        progress.verifiedFiles = nil
+        progress.publishedFiles = nil
+        progress.currentDestination = nil
+        progress.currentItemName = selectedProjects.first?.projectName ?? ""
+        progress.operationStatus = "Préparation"
+        progress.currentFileName = ""
         progress.logs.removeAll()
         
-        backupTask = Task.detached {
-            await self.executeBackup(for: selectedProjects)
+        backupTask = Task(priority: .utility) {
+            await self.executeBackup(for: selectedProjects, settings: snapshot)
         }
     }
     
-    private func executeBackup(for selectedProjects: [VideoProject]) async {
-        let checkPause: @Sendable () async throws -> Void = { [weak self] in
-            while await self?.progress.isPaused == true {
-                try Task.checkCancellation()
-                try await Task.sleep(nanoseconds: 500_000_000)
-            }
-            try Task.checkCancellation()
-        }
-        
-        let sources = await MainActor.run { self.config.sourceURLs }
-        guard !sources.isEmpty else { return }
-        let allDestinations = await MainActor.run {
-            Set(selectedProjects.flatMap { project -> [URL] in
-                let settings = project.customSettings ?? self.globalSettings
-                return settings.rendersDestinationURLs
-                    + settings.projectsDestinationURLs
-                    + settings.rushDestinationURLs
-                    + settings.customBackupCategories.flatMap(\.destinationURLs)
-            })
-        }
-        
-        // Start accessing all bookmarks
+    private var verifiedFullArchives: [URL: [URL]] = [:]
+
+    private func executeBackup(for selectedProjects: [VideoProject], settings: [ProjectSettings]) async {
+        let checkPause = pauseCheckpoint
+        let sources = config.sourceURLs
+        let allDestinations = Set(settings.flatMap {
+            $0.rendersDestinationURLs + $0.projectsDestinationURLs + $0.rushDestinationURLs
+                + $0.customBackupCategories.flatMap(\.destinationURLs)
+        })
         for source in sources { _ = BookmarkManager.shared.startAccessing(url: source) }
         for destination in allDestinations { _ = BookmarkManager.shared.startAccessing(url: destination) }
-        
         defer {
             for source in sources { BookmarkManager.shared.stopAccessing(url: source) }
             for destination in allDestinations { BookmarkManager.shared.stopAccessing(url: destination) }
-            
-            Task { @MainActor in
-                self.progress.isRunning = false
-                self.log("Processus de sauvegarde terminé.", type: .success)
-                self.scanProjects() // Rescan after backup to update list
-            }
+            progress.isRunning = false
+            backupTask = nil
         }
-        
+
+        var report = BackupReport()
+        var partialDestinations: [String] = []
+        var published: [BackupJob] = []
+        var processing: VideoProject?
         do {
-            // Calculer la taille totale requise (approximation)
-            let totalRequiredSize = selectedProjects.reduce(0) { $0 + $1.totalSize }
-            // On vérifie grossièrement sur la première destination projet si elle existe
-            let firstProjectDest = await MainActor.run {
-                selectedProjects.lazy.compactMap { ($0.customSettings ?? self.globalSettings).projectsDestinationURLs.first }.first
-            }
-            if let firstProjectDest {
-                let hasSpace = try await fileManagerService.checkAvailableSpace(at: firstProjectDest, requiredBytes: totalRequiredSize)
-                
-                if !hasSpace {
-                    let requiredGB = Double(totalRequiredSize) / 1_073_741_824.0
-                    let msg = "Espace disque insuffisant sur la destination : \(firstProjectDest.lastPathComponent). Environ \(String(format: "%.1f", requiredGB)) Go requis."
-                    await MainActor.run { 
-                        self.log(msg, type: .error)
-                        self.errorMessage = msg
-                        self.showErrorAlert = true
-                        self.progress.isRunning = false
-                    }
-                    return
+            let plans = try zip(selectedProjects, settings).map { try BackupProjectPlan(project: $0.0, settings: $0.1) }
+            try await fileManagerService.validatePlans(plans, protectedRoots: sources + projects.map(\.url))
+            for plan in plans {
+                guard let origin = sources.first(where: { plan.project.url.deletingLastPathComponent().standardizedFileURL.path == $0.standardizedFileURL.path }) else {
+                    throw BackupIssue("La sélection a changé. Relancer le scan.")
+                }
+                try BookmarkManager.shared.validateSelection(origin)
+                for job in plan.jobs {
+                    try BookmarkManager.shared.validateSelection(job.destination.deletingLastPathComponent().deletingLastPathComponent())
                 }
             }
-            
-            var currentReport = BackupReport()
-            
-            for project in selectedProjects {
-                let settings = project.customSettings ?? self.globalSettings
-                let rendersDests = settings.rendersDestinationURLs
-                let projectsDests = settings.projectsDestinationURLs
-                let rushsDests = settings.rushDestinationURLs
-                let rendersLabel = folderName(from: settings.useRenderSubfolder && !settings.renderSubfolderName.isEmpty
-                    ? settings.renderFolderName + "/" + settings.renderSubfolderName
-                    : settings.renderFolderName)
-                let rushLabel = folderName(from: settings.rushFolderName)
-                let archiveLabel = project.url.lastPathComponent
-                var projectDestinations: [String] = []
-                var projectError: String? = nil
-                var projectSuccess = true
-                
-                await MainActor.run {
-                    self.progress.currentItemName = project.projectName
-                    self.log("Début du traitement de \(project.projectName)...", type: .info)
-                }
-                
-                // Etape 1: Sauvegarde des Rendus
-                if settings.showRendersBackup && settings.rendersFolderIsBackup && settings.enableRendersBackup && !rendersDests.isEmpty {
-                    var renduSourceURL = project.url.appendingPathComponent(settings.renderFolderName)
-                    if settings.useRenderSubfolder && !settings.renderSubfolderName.trimmingCharacters(in: CharacterSet.whitespaces).isEmpty {
-                        renduSourceURL.appendPathComponent(settings.renderSubfolderName.trimmingCharacters(in: CharacterSet.whitespaces))
-                    }
-                    
-                    var isDir: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: renduSourceURL.path, isDirectory: &isDir), isDir.boolValue {
-                        for renduDest in rendersDests {
-                            let clientRenduDestURL = renduDest.appendingPathComponent(project.clientName)
-                            try? await fileManagerService.createDirectoryIfNeeded(at: clientRenduDestURL)
-                            
-                            let finalRenduDestURL = clientRenduDestURL.appendingPathComponent(project.projectName)
-                            
-                            await MainActor.run { self.progress.currentItemName = "\(project.projectName) (\(rendersLabel))" }
-                            let resolution = await handleCollision(sourceURL: renduSourceURL, destURL: finalRenduDestURL, itemName: "\(rendersLabel) de \(project.projectName)")
-                            if resolution == .skip {
-                                await MainActor.run { self.log("⏭️ Rendus ignorés pour \(project.projectName)", type: .info) }
-                                continue
-                            }
-                            
-                            self.resetSpeedTracker()
-                            let renduSuccess: Bool?
-                            if resolution == .merge {
-                                renduSuccess = try? await fileManagerService.mergeItemAndVerify(from: renduSourceURL, to: finalRenduDestURL, checkPause: checkPause) { [weak self] copied, total in
-                                    Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                                }
-                            } else {
-                                renduSuccess = try? await fileManagerService.copyItemAndVerify(from: renduSourceURL, to: finalRenduDestURL, checkPause: checkPause) { [weak self] copied, total in
-                                    Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                                }
-                            }
-                            
-                            if renduSuccess == true {
-                                if !projectDestinations.contains(rendersLabel) { projectDestinations.append(rendersLabel) }
-                                await MainActor.run { self.log("✅ Rendus copiés avec succès : \(project.projectName) (-> \(renduDest.lastPathComponent))", type: .success) }
-                            } else {
-                                projectSuccess = false
-                                projectError = "Échec de vérification pour les rendus sur une des destinations"
-                                await MainActor.run { self.log("❌ \(projectError!) : \(project.projectName) (-> \(renduDest.lastPathComponent))", type: .error) }
-                            }
-                        }
-                    } else {
-                        let folderDesc = (settings.useRenderSubfolder && !settings.renderSubfolderName.isEmpty) ? "\(settings.renderFolderName)/\(settings.renderSubfolderName)" : settings.renderFolderName
-                        await MainActor.run { self.log("⚠️ Aucun dossier '\(folderDesc)' trouvé pour \(project.projectName)", type: .warning) }
-                    }
-                }
-                
-                // Etape 2: Sauvegarde des Rushs (Si activé)
-                if settings.showRushBackup && settings.rushFolderIsBackup && settings.enableRushBackup && !rushsDests.isEmpty {
-                    let rushSourceURL = project.url.appendingPathComponent(settings.rushFolderName)
-                    var isDir: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: rushSourceURL.path, isDirectory: &isDir) {
-                        for rushDest in rushsDests {
-                            let clientRushDestURL = rushDest.appendingPathComponent(project.clientName)
-                            try? await fileManagerService.createDirectoryIfNeeded(at: clientRushDestURL)
-                            
-                            let finalRushDestURL = clientRushDestURL.appendingPathComponent(project.projectName)
-                            
-                            await MainActor.run { 
-                                self.progress.currentItemName = "\(project.projectName) (\(rushLabel))"
-                                self.log("Copie des Rushs pour \(project.projectName) (-> \(rushDest.lastPathComponent))...", type: .info) 
-                            }
-                            
-                            let resolution = await handleCollision(sourceURL: rushSourceURL, destURL: finalRushDestURL, itemName: "\(rushLabel) de \(project.projectName)")
-                            if resolution == .skip {
-                                await MainActor.run { self.log("⏭️ Rushs ignorés pour \(project.projectName)", type: .info) }
-                                continue
-                            }
-                            
-                            self.resetSpeedTracker()
-                            let success: Bool?
-                            if resolution == .merge {
-                                success = try? await fileManagerService.mergeItemAndVerify(from: rushSourceURL, to: finalRushDestURL, checkPause: checkPause) { [weak self] copied, total in
-                                    Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                                }
-                            } else {
-                                success = try? await fileManagerService.copyItemAndVerify(from: rushSourceURL, to: finalRushDestURL, checkPause: checkPause) { [weak self] copied, total in
-                                    Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                                }
-                            }
-                            if success == true {
-                                if !projectDestinations.contains(rushLabel) { projectDestinations.append(rushLabel) }
-                                await MainActor.run { self.log("✅ Rushs \(project.projectName) copiés avec succès (-> \(rushDest.lastPathComponent)).", type: .success) }
-                            } else {
-                                projectSuccess = false
-                                projectError = "Erreur de vérification des Rushs sur une des destinations"
-                                await MainActor.run { self.log("❌ \(projectError!) : \(project.projectName) (-> \(rushDest.lastPathComponent))", type: .error) }
-                            }
-                        }
-                    } else {
-                        await MainActor.run { self.log("⚠️ Aucun dossier '\(settings.rushFolderName)' trouvé pour \(project.projectName)", type: .warning) }
-                    }
-                }
-
-                // Etape 3: Sauvegardes personnalisées (Musique, Sound Design, etc.)
-                for category in settings.customBackupCategories where category.isBackup && category.isEnabled && !category.destinationURLs.isEmpty {
-                    let categorySourceURL = category.pathComponents.reduce(project.url) {
-                        $0.appendingPathComponent($1, isDirectory: true)
-                    }
-                    var isDirectory: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: categorySourceURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                        await MainActor.run {
-                            self.log("⚠️ Aucun dossier '\(category.relativePath)' trouvé pour \(project.projectName)", type: .warning)
-                        }
-                        continue
-                    }
-
-                    for destination in category.destinationURLs {
-                        let clientDestination = destination.appendingPathComponent(project.clientName)
-                        try? await fileManagerService.createDirectoryIfNeeded(at: clientDestination)
-                        let finalDestination = clientDestination.appendingPathComponent(project.projectName)
-
-                        await MainActor.run {
-                            self.progress.currentItemName = "\(project.projectName) (\(category.folderName))"
-                            self.log("Copie de \(category.folderName) pour \(project.projectName) (-> \(destination.lastPathComponent))...", type: .info)
-                        }
-
-                        let resolution = await handleCollision(
-                            sourceURL: categorySourceURL,
-                            destURL: finalDestination,
-                            itemName: "\(category.folderName) de \(project.projectName)"
-                        )
-                        if resolution == .skip { continue }
-
-                        self.resetSpeedTracker()
-                        let success: Bool?
-                        if resolution == .merge {
-                            success = try? await fileManagerService.mergeItemAndVerify(from: categorySourceURL, to: finalDestination, checkPause: checkPause) { [weak self] copied, total in
-                                Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                            }
-                        } else {
-                            success = try? await fileManagerService.copyItemAndVerify(from: categorySourceURL, to: finalDestination, checkPause: checkPause) { [weak self] copied, total in
-                                Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                            }
-                        }
-
-                        if success == true {
-                            if !projectDestinations.contains(category.folderName) { projectDestinations.append(category.folderName) }
-                            await MainActor.run { self.log("✅ \(category.folderName) copié avec succès (-> \(destination.lastPathComponent)).", type: .success) }
-                        } else {
-                            projectSuccess = false
-                            projectError = "Erreur de vérification pour \(category.folderName)"
-                            await MainActor.run { self.log("❌ \(projectError!)", type: .error) }
-                        }
-                    }
-                }
-                
-                // Etape 4: Sauvegarde du projet entier (Archive)
-                var archSuccessGlobal = true
-                if settings.enableProjectsBackup && !projectsDests.isEmpty {
-                    for projectsDest in projectsDests {
-                        let clientProjectDestURL = projectsDest.appendingPathComponent(project.clientName)
-                        try? await fileManagerService.createDirectoryIfNeeded(at: clientProjectDestURL)
-                        
-                        let finalProjectDestURL = clientProjectDestURL.appendingPathComponent(project.url.lastPathComponent)
-                        
-                        await MainActor.run { 
-                            self.progress.currentItemName = "\(project.projectName) (\(archiveLabel))"
-                            self.log("Copie du projet pour \(project.projectName) (-> \(projectsDest.lastPathComponent))...", type: .info) 
-                        }
-                        
-                        let excludedRootFolders = archiveExclusions(for: settings).map(\.path)
-                        
-                        let resolution = await handleCollision(
-                            sourceURL: project.url,
-                            destURL: finalProjectDestURL,
-                            itemName: "\(archiveLabel) — \(project.projectName)",
-                            excludedRootFolders: excludedRootFolders
-                        )
+            try Task.checkCancellation()
+            for plan in plans {
+                try await checkPause()
+                let project = plan.project
+                processing = project
+                partialDestinations = []
+                published = []
+                var destinations: [String] = []
+                var errors: [String] = []
+                var warnings: [String] = []
+                var fullArchives: [URL] = []
+                log("Début du traitement de \(project.projectName)...", type: .info)
+                if plan.jobs.isEmpty { errors.append("Aucune sauvegarde activée avec une destination.") }
+                for job in plan.jobs {
+                    try await checkPause()
+                    progress.currentDestination = job.destination
+                    progress.currentItemName = "\(project.projectName) (\(job.label))"
+                    do {
+                        let expected = try DestinationExpectation.capture(job.destination)
+                        let resolution = try await handleCollision(sourceURL: job.source, destURL: job.destination, itemName: job.label, expected: expected)
+                        try Task.checkCancellation()
                         if resolution == .skip {
-                            await MainActor.run { self.log("⏭️ Projet ignoré pour \(project.projectName)", type: .info) }
+                            errors.append("Transfert « \(job.label) » ignoré vers \(job.destination.path) : non vérifié.")
+                            log("⏭️ \(errors.last!)", type: .warning)
                             continue
                         }
-                        
-                        self.resetSpeedTracker()
-                        let archSuccess: Bool?
-                        if resolution == .merge {
-                            archSuccess = try? await fileManagerService.mergeItemAndVerify(from: project.url, to: finalProjectDestURL, excludedRootFolders: excludedRootFolders, checkPause: checkPause) { [weak self] copied, total in
-                                Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                            }
-                        } else {
-                            archSuccess = try? await fileManagerService.copyItemAndVerify(from: project.url, to: finalProjectDestURL, excludedRootFolders: excludedRootFolders, checkPause: checkPause) { [weak self] copied, total in
-                                Task { @MainActor in self?.handleProgress(copied: copied, total: total) }
-                            }
-                        }
-                        
-                        if archSuccess == true {
-                            if !projectDestinations.contains(archiveLabel) { projectDestinations.append(archiveLabel) }
-                            await MainActor.run { self.log("✅ Projet \(project.projectName) archivé avec succès (-> \(projectsDest.lastPathComponent)).", type: .success) }
-                            
-                            // Etape 4 : Pas de nettoyage post-transfert (Les dossiers ont été ignorés à la volée pendant la copie grâce à exclusions)
-                        } else {
-                            archSuccessGlobal = false
-                            projectSuccess = false
-                            projectError = "Échec de vérification de l'archive sur une des destinations"
-                            await MainActor.run { self.log("❌ \(projectError!) : \(project.projectName) (-> \(projectsDest.lastPathComponent))", type: .error) }
-                        }
+                        guard let origin = sources.first(where: { project.url.deletingLastPathComponent().standardizedFileURL.path == $0.standardizedFileURL.path }) else { throw BackupEngineError.invalidPath(project.url.path) }
+                        try BookmarkManager.shared.validateSelection(origin)
+                        try BookmarkManager.shared.validateSelection(job.destination.deletingLastPathComponent().deletingLastPathComponent())
+                        let transferWarnings = try await performVerifiedTransfer(from: job.source, to: job.destination, resolution: resolution,
+                            excludedRootFolders: job.exclusions, expected: expected, checkPause: checkPause)
+                        warnings += transferWarnings
+                        destinations.append("\(job.label) → \(job.destination.path)")
+                        published.append(job)
+                        partialDestinations = destinations
+                        if job.fullArchive { fullArchives.append(job.destination) }
+                        log("✅ Transfert « \(job.label) » vérifié : \(project.projectName) → \(job.destination.path)", type: .success)
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        LoggerService.shared.recordFailure(error)
+                        let description = "\(job.label) → \(job.destination.path) : \(error.localizedDescription)"
+                        errors.append(description)
+                        log("❌ \(project.projectName) — \(description)", type: .error)
                     }
                 }
-                
-                if settings.enableProjectsBackup && !archSuccessGlobal {
-                    currentReport.addResult(project: project, success: false, destinations: projectDestinations, errorDescription: projectError)
-                } else if projectSuccess {
-                    currentReport.addResult(project: project, success: true, destinations: projectDestinations)
-                } else {
-                    currentReport.addResult(project: project, success: false, destinations: projectDestinations, errorDescription: projectError)
+                var independent = !fullArchives.isEmpty && errors.isEmpty && warnings.isEmpty && config.deleteOriginalProject
+                if independent {
+                    for archive in fullArchives {
+                        if !(await fileManagerService.qualifyForCleanup(source: project.url, destination: archive)) { independent = false }
+                    }
                 }
-                
-                await MainActor.run {
-                    self.progress.completedProjects += 1
+                if independent {
+                    verifiedFullArchives[project.url] = fullArchives
                 }
+                report.addResult(project: project, success: errors.isEmpty, destinations: destinations,
+                    errorDescription: errors.isEmpty ? nil : errors.joined(separator: "\n"),
+                    sourceCleanupEligible: independent, warnings: warnings, fullArchive: !fullArchives.isEmpty, published: published)
+                processing = nil
+                progress.completedProjects += 1
             }
-            
-            await MainActor.run {
-                self.progress.isRunning = false
-                self.backupReport = currentReport
-                self.showReportDialog = true
+            backupReport = report
+            showReportDialog = true
+            let incomplete = report.results.filter { !$0.success }.count
+            log(incomplete == 0 ? "Sauvegarde terminée : tous les transferts demandés ont été vérifiés."
+                : "Sauvegarde terminée : \(incomplete) projet(s) incomplet(s) ou en erreur. Les originaux ont été conservés.",
+                type: incomplete == 0 ? .success : .warning)
+            // No automatic whole-source rescan after an already expensive backup.
+        } catch is CancellationError {
+            if let processing {
+                report.addResult(project: processing, success: false, destinations: partialDestinations, errorDescription: "Interrompu avant la fin du projet.", published: published)
             }
-            
+            let done = Set(report.results.map { $0.project.url })
+            for project in selectedProjects where !done.contains(project.url) {
+                report.addResult(project: project, success: false, destinations: [], errorDescription: "En attente au moment de l’arrêt.")
+            }
+            backupReport = report
+            showReportDialog = true
+            log("Sauvegarde interrompue. Les fichiers déjà validés restent disponibles ; aucun original n’a été supprimé.", type: .warning)
+            progress.operationStatus = "Interrompue"
         } catch {
-            await MainActor.run {
-                self.log("Erreur critique: \(error.localizedDescription)", type: .error)
-            }
+            log("Sauvegarde arrêtée : \(error.localizedDescription)", type: .error)
+            errorMessage = error.localizedDescription
+            showErrorAlert = true
+            progress.operationStatus = "Erreur"
         }
     }
-    
+
     private func log(_ message: String, type: LogEntry.LogType) {
+        if progress.logs.count >= 1000 { progress.logs.removeFirst(100) }
         progress.logs.append(LogEntry(message: message, type: type))
         let prefix: String
         switch type {
@@ -665,51 +658,75 @@ class BackupViewModel {
         LoggerService.shared.log("[\(prefix)] \(message)")
     }
     
-    func confirmDeletionAndFinish() {
-        guard let report = backupReport else { return }
-        
-        Task.detached {
-            for project in report.successfulProjects {
+    func confirmDeletionAndFinish(restorationConfirmed: Bool) {
+        guard restorationConfirmed, let report = backupReport, !progress.isRunning else { return }
+        let candidates = report.cleanupEligibleProjects
+        let archives = verifiedFullArchives
+        showReportDialog = false
+        progress.isRunning = true
+        progress.operationStatus = "Vérification avant déplacement à la corbeille"
+        backupTask = Task {
+            defer { progress.isRunning = false; backupTask = nil }
+            for project in candidates {
+                if Task.isCancelled { break }
+                guard let destinations = archives[project.url], !destinations.isEmpty else { continue }
                 do {
-                    try FileManager.default.removeItem(at: project.url)
-                    await MainActor.run { self.log("🗑️ Source supprimée définitivement : \(project.projectName)", type: .info) }
+                    try await fileManagerService.trashSourceIfFullyVerified(project.url, destinations: destinations, restorationConfirmed: restorationConfirmed, rate: activeIOLimit, checkPause: pauseCheckpoint, status: displayStatus)
+                    log("🗑️ Original déplacé dans la corbeille après re-vérification : \(project.projectName)", type: .info)
                 } catch {
-                    await MainActor.run { self.log("❌ Erreur lors de la suppression de \(project.projectName) : \(error.localizedDescription)", type: .error) }
+                    log("Original conservé — \(project.projectName) : \(error.localizedDescription)", type: .warning)
                 }
             }
-            
-            await MainActor.run {
-                self.showReportDialog = false
-                self.backupReport = nil
-                self.scanProjects()
-            }
+            backupReport = nil
+            verifiedFullArchives.removeAll()
+            progress.isRunning = false
+            scanProjects()
         }
     }
-    
+
     func closeReport() {
         self.showReportDialog = false
         self.backupReport = nil
-        self.scanProjects()
+        verifiedFullArchives.removeAll()
     }
     
+    private var didRestore = false
     func restoreBookmarks() {
-        var sources = BookmarkManager.shared.getURLs(forKey: "sourceURLs")
+        guard !didRestore else { return }
+        didRestore = true
+        isRestoringConfiguration = true
+        defer {
+            isRestoringConfiguration = false
+            persistGlobalConfigurationMetadata()
+        }
+
+        var sources = restoredURLs(bookmarkKey: "sourceURLs", pathKey: "sourceURLPaths.v1")
         if sources.isEmpty, let legacySource = BookmarkManager.shared.getURL(forKey: "sourceURL") { sources = [legacySource] }
         config.sourceURLs = sources
         
-        let renders = BookmarkManager.shared.getURLs(forKey: "rendersDestinationURLs")
-        if !renders.isEmpty { config.rendersDestinationURLs = renders }
+        config.rendersDestinationURLs = restoredURLs(
+            bookmarkKey: "rendersDestinationURLs",
+            pathKey: "rendersDestinationURLPaths.v1"
+        )
         
-        let projects = BookmarkManager.shared.getURLs(forKey: "projectsDestinationURLs")
-        if !projects.isEmpty { config.projectsDestinationURLs = projects }
+        config.projectsDestinationURLs = restoredURLs(
+            bookmarkKey: "projectsDestinationURLs",
+            pathKey: "projectsDestinationURLPaths.v1"
+        )
         
-        let rushs = BookmarkManager.shared.getURLs(forKey: "rushDestinationURLs")
-        if !rushs.isEmpty { config.rushDestinationURLs = rushs }
+        config.rushDestinationURLs = restoredURLs(
+            bookmarkKey: "rushDestinationURLs",
+            pathKey: "rushDestinationURLPaths.v1"
+        )
 
         if let data = UserDefaults.standard.data(forKey: "customBackupCategories"),
            var categories = try? JSONDecoder().decode([CustomBackupCategory].self, from: data) {
             for index in categories.indices {
-                categories[index].destinationURLs = BookmarkManager.shared.getURLs(forKey: "customBackupCategory.\(categories[index].id.uuidString)")
+                let identifier = categories[index].id.uuidString
+                categories[index].destinationURLs = restoredURLs(
+                    bookmarkKey: "customBackupCategory.\(identifier)",
+                    pathKey: "customBackupCategory.paths.\(identifier)"
+                )
             }
             customBackupCategories = categories
         }
@@ -724,7 +741,24 @@ class BackupViewModel {
         }
         for category in customBackupCategories {
             BookmarkManager.shared.saveBookmarks(for: category.destinationURLs, key: "customBackupCategory.\(category.id.uuidString)")
+            UserDefaults.standard.set(
+                category.destinationURLs.map(\.path),
+                forKey: "customBackupCategory.paths.\(category.id.uuidString)"
+            )
         }
+    }
+
+    private func persistGlobalConfigurationMetadata() {
+        let defaults = UserDefaults.standard
+        defaults.set(config.sourceURLs.map(\.path), forKey: "sourceURLPaths.v1")
+        defaults.set(config.rendersDestinationURLs.map(\.path), forKey: "rendersDestinationURLPaths.v1")
+        defaults.set(config.projectsDestinationURLs.map(\.path), forKey: "projectsDestinationURLPaths.v1")
+        defaults.set(config.rushDestinationURLs.map(\.path), forKey: "rushDestinationURLPaths.v1")
+        defaults.set(config.deleteOriginalProject, forKey: "deleteOriginalProject")
+    }
+
+    private func restoredURLs(bookmarkKey: String, pathKey: String) -> [URL] {
+        BookmarkManager.shared.restoredURLs(key: bookmarkKey, paths: UserDefaults.standard.stringArray(forKey: pathKey) ?? [])
     }
 
     func pathComponents(from path: String) -> [String] {
@@ -735,91 +769,156 @@ class BackupViewModel {
     private var lastProgressDate: Date? = nil
     private var lastCopiedBytes: Int64 = 0
     
+    private var transferGeneration = UUID()
+
     private func resetSpeedTracker() {
-        Task { @MainActor in
-            self.lastProgressDate = nil
-            self.lastCopiedBytes = 0
-            self.progress.speedMBps = 0.0
-            self.progress.estimatedTimeRemaining = nil
+        lastProgressDate = nil
+        lastCopiedBytes = 0
+        progress.speedMBps = 0
+        progress.estimatedTimeRemaining = nil
+        progress.writtenFiles = nil
+        progress.verifiedFiles = nil
+        progress.publishedFiles = nil
+        progress.operationStatus = "Préparation"
+        progress.currentFileName = ""
+        progress.currentFileProcessedBytes = 0
+        progress.currentFileTotalBytes = 0
+        progress.copiedBytes = 0
+        progress.totalBytes = 0
+        progress.currentFileProgress = 0
+    }
+
+    private func handleTransferStatus(_ status: BackupTransferStatus) {
+        switch status.phase {
+        case .preparing: progress.operationStatus = "Préparation"
+        case .comparing: progress.operationStatus = "Analyse"
+        case .copying: progress.operationStatus = "Copie"
+        case .verifying: progress.operationStatus = "Vérification"
+        case .finalizing: progress.operationStatus = "Publication en cours"
+        case .published: progress.operationStatus = "Archive publiée"
+        }
+        if let value = status.writtenFiles { progress.writtenFiles = value }
+        if let value = status.verifiedFiles { progress.verifiedFiles = value }
+        if let value = status.publishedFiles {
+            progress.publishedFiles = value
+            progress.currentFileProgress = 1
+        }
+        if status.phase != .copying {
+            progress.speedMBps = 0
+            progress.estimatedTimeRemaining = nil
+            lastProgressDate = nil
+        }
+        progress.currentFileName = status.fileName
+        progress.currentFileProcessedBytes = status.processedBytes
+        progress.currentFileTotalBytes = status.totalBytes
+    }
+
+    private func handleProgress(copied: Int64, total: Int64) {
+        progress.copiedBytes = max(progress.copiedBytes, copied)
+        progress.totalBytes = total
+        progress.currentFileProgress = total > 0 ? min(1, Double(progress.copiedBytes) / Double(total)) : (progress.publishedFiles == nil ? 0 : 1)
+        guard progress.operationStatus == "Copie" else { return }
+        let now = Date()
+        if let last = lastProgressDate, now.timeIntervalSince(last) >= 1 {
+            let speed = max(0, Double(copied - lastCopiedBytes) / now.timeIntervalSince(last) / 1_048_576)
+            progress.speedMBps = speed
+            progress.estimatedTimeRemaining = speed > 0 ? Double(max(0, total - copied)) / 1_048_576 / speed : nil
+            lastProgressDate = now
+            lastCopiedBytes = copied
+        } else if lastProgressDate == nil {
+            lastProgressDate = now
+            lastCopiedBytes = copied
         }
     }
-    
-    private func handleProgress(copied: Int64, total: Int64) {
-        Task { @MainActor in
-            self.progress.copiedBytes = copied
-            self.progress.totalBytes = total
-            self.progress.currentFileProgress = total > 0 ? Double(copied) / Double(total) : 0.0
-            
-            let now = Date()
-            if let lastDate = self.lastProgressDate {
-                let timeDelta = now.timeIntervalSince(lastDate)
-                if timeDelta >= 1.0 { // Mise à jour de la vitesse toutes les secondes
-                    let bytesDelta = copied - self.lastCopiedBytes
-                    let speedMBps = Double(bytesDelta) / timeDelta / 1_048_576.0
-                    self.progress.speedMBps = max(0, speedMBps)
-                    
-                    if speedMBps > 0 {
-                        self.progress.estimatedTimeRemaining = Double(total - copied) / 1_048_576.0 / speedMBps
-                    }
-                    
-                    self.lastProgressDate = now
-                    self.lastCopiedBytes = copied
-                }
-            } else {
-                self.lastProgressDate = now
-                self.lastCopiedBytes = copied
+
+    private func performVerifiedTransfer(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        resolution: CollisionResolution,
+        excludedRootFolders: [String] = [], expected: DestinationExpectation,
+        checkPause: @escaping @Sendable () async throws -> Void
+    ) async throws -> [String] {
+        transferGeneration = UUID()
+        let generation = transferGeneration
+        resetSpeedTracker()
+
+        let statusCallback: @Sendable (BackupTransferStatus) -> Void = { [weak self] status in
+            Task { @MainActor in
+                guard let self, self.transferGeneration == generation, self.progress.isRunning else { return }
+                self.handleTransferStatus(status)
             }
         }
+        let progressCallback: @Sendable (Int64, Int64) -> Void = { [weak self] copied, total in
+            Task { @MainActor in
+                guard let self, self.transferGeneration == generation, self.progress.isRunning else { return }
+                self.handleProgress(copied: copied, total: total)
+            }
+        }
+
+        let warnings = BackupWarningCollector()
+        let warningCallback: @Sendable (String) -> Void = { [weak self] message in
+            warnings.append(message)
+            Task { @MainActor in self?.log(message, type: .warning) }
+        }
+        let metricsCallback: @Sendable (BackupTransferMetrics) -> Void = { [weak self] metrics in
+            LoggerService.shared.record(metrics)
+            guard metrics.final else { return }
+            let message = String(format: "Moteur : %d fichiers copiés, %d réutilisés, %d lots ; source lue %.1f Mo, destination lue %.1f Mo, écrits %.1f Mo ; %.1f s.", metrics.copiedFiles, metrics.reusedFiles, metrics.verificationBatches, Double(metrics.sourceReadBytes)/1_048_576, Double(metrics.destinationReadBytes)/1_048_576, Double(metrics.writtenBytes)/1_048_576, metrics.elapsedSeconds)
+            Task { @MainActor in self?.log(message, type: .info) }
+        }
+        switch resolution {
+        case .merge:
+            _ = try await fileManagerService.mergeItemAndVerify(
+                from: sourceURL,
+                to: destinationURL,
+                excludedRootFolders: excludedRootFolders,
+                checkPause: checkPause,
+                statusCallback: statusCallback,
+                warningCallback: warningCallback,
+                metricsCallback: metricsCallback,
+                ioBytesPerSecond: activeIOLimit, expected: expected,
+                progressCallback: progressCallback
+            )
+        case .replace:
+            _ = try await fileManagerService.copyItemAndVerify(
+                from: sourceURL,
+                to: destinationURL,
+                excludedRootFolders: excludedRootFolders,
+                checkPause: checkPause,
+                statusCallback: statusCallback,
+                warningCallback: warningCallback,
+                metricsCallback: metricsCallback,
+                ioBytesPerSecond: activeIOLimit, expected: expected,
+                progressCallback: progressCallback
+            )
+        case .skip:
+            return []
+        }
+        return warnings.values
+    }
+
+    private func destinationDescription(_ destinationURL: URL) -> String {
+        let components = destinationURL.standardizedFileURL.pathComponents
+        if components.count > 2, components[1] == "Volumes" {
+            return components.dropFirst(2).joined(separator: " › ")
+        }
+        return destinationURL.path
     }
 }
 
 extension BackupViewModel {
-    func handleCollision(sourceURL: URL, destURL: URL, itemName: String, excludedRootFolders: [String] = []) async -> CollisionResolution {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: destURL.path) else { return .replace }
-
-        let sourceSize = FileManagerService().calculateSize(at: sourceURL, excludedRootFolders: excludedRootFolders)
-        let destSize = FileManagerService().calculateSize(at: destURL)
-        
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .file
-        let sSource = formatter.string(fromByteCount: sourceSize)
-        let sDest = formatter.string(fromByteCount: destSize)
-        
-        var message = "Le dossier \(itemName) existe déjà sur la destination (\(destURL.lastPathComponent)).\n\n"
-        message += "• Source : \(sSource)\n"
-        message += "• Destination existante : \(sDest)\n\n"
-        
-        var type: CollisionType = .normal
-
-        let contentsAreIdentical = FileManagerService().itemsAreEquivalent(
-            from: sourceURL,
-            to: destURL,
-            excludedRootFolders: excludedRootFolders
-        )
-
-        if contentsAreIdentical {
-            message += "✅ L’arborescence et le contenu de chaque fichier sont identiques."
-            type = .perfectlyIdentical
-        } else if sourceSize == destSize {
-            message += "⚠️ Les tailles sont identiques, mais le contenu d’au moins un fichier diffère."
-        } else if sourceSize > destSize {
-            message += "⚠️ La source est plus volumineuse. Il manque probablement des éléments sur la destination."
-        } else {
-            message += "⚠️ La destination est plus volumineuse."
-        }
-        
+    func handleCollision(sourceURL: URL, destURL: URL, itemName: String, expected: DestinationExpectation) async throws -> CollisionResolution {
+        try Task.checkCancellation()
+        if case .absent = expected { return .replace }
+        try Task.checkCancellation()
+        progress.operationStatus = "Choix de la sauvegarde"
+        collisionMessage = "« \(itemName) » existe déjà sur la destination.\n\nSource : \(sourceURL.path)\nDestination : \(destURL.path)\n\nCompléter ajoute les manquants et remplace les fichiers différents, sans supprimer les fichiers supplémentaires. Le contenu est vérifié. Remplacer prépare et vérifie une nouvelle copie avant de remplacer l’ancienne. Ignorer ne vérifie pas cette sauvegarde."
         return await withCheckedContinuation { continuation in
-            Task { @MainActor in
-                self.collisionType = type
-                self.collisionMessage = message
-                self.collisionResolutionContinuation = continuation
-                self.showCollisionDialog = true
-            }
+            collisionResolutionContinuation = continuation
+            showCollisionDialog = true
         }
     }
-    
+
     func resolveCollision(_ resolution: CollisionResolution) {
         self.showCollisionDialog = false
         if let continuation = self.collisionResolutionContinuation {

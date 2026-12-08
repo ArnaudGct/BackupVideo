@@ -1,336 +1,246 @@
 import Foundation
 
-private struct DirectorySnapshot {
-    var files = Set<String>()
-    var directories = Set<String>()
+struct BackupTransferStatus: Sendable {
+    enum Phase: Sendable { case preparing, comparing, copying, verifying, finalizing, published }
+    let phase: Phase
+    let fileName: String
+    let processedBytes: Int64
+    let totalBytes: Int64
+    var writtenFiles: Int? = nil
+    var verifiedFiles: Int? = nil
+    var publishedFiles: Int? = nil
 }
 
+/// Facade used by scanning and transfers. Content I/O never runs on SwiftUI's main actor.
 actor FileManagerService {
-    let fileManager = FileManager.default
-    
-    // Vérifier si l'espace disque est suffisant
-    func checkAvailableSpace(at destinationURL: URL, requiredBytes: Int64) throws -> Bool {
-        do {
-            // Utilisation de la méthode la plus fiable (statfs sous-jacent)
-            let attributes = try fileManager.attributesOfFileSystem(forPath: destinationURL.path)
-            if let freeSize = attributes[.systemFreeSize] as? NSNumber {
-                // On ajoute une marge de 1 Go par sécurité
-                let buffer: Int64 = 1_073_741_824
-                return freeSize.int64Value > (requiredBytes + buffer)
+    func validatePlans(_ plans: [BackupProjectPlan], protectedRoots: [URL] = []) throws {
+        try BackupProjectPlan.validateDestinations(plans, protectedRoots: protectedRoots)
+        let missing = plans.flatMap { plan in plan.incomplete.map { plan.project.projectName + " · " + $0 } }
+        if !missing.isEmpty { throw BackupIssue(missing.joined(separator: "\n")) }
+        for plan in plans {
+            guard !plan.jobs.isEmpty else { throw BackupIssue("Aucune copie activée pour " + plan.project.projectName) }
+            for job in plan.jobs {
+                guard let source = try? BackupFileIdentity.read(job.source), source.isDirectory || source.isRegular else {
+                    throw BackupIssue("Source activée absente ou incompatible : " + job.source.path)
+                }
+                _ = try BackupDestinationGuard(source: job.source, destination: job.destination)
             }
-        } catch {
-            print("Impossible de vérifier l'espace disque pour \(destinationURL): \(error)")
         }
-        
-        // Si on ne peut vraiment pas déterminer l'espace (ex: NAS SMB), on ne bloque pas
+    }
+
+    func destinationExists(_ url: URL) throws -> Bool {
+        do { _ = try BackupFileIdentity.read(url); return true }
+        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == 2 { return false }
+    }
+
+    private struct Qualification {
+        let generation: UUID
+        let source: BackupFileIdentity
+        let volume: String
+    }
+    private var qualified: [URL: Qualification] = [:]
+
+    func qualifyForCleanup(source: URL, destination: URL) -> Bool {
+        qualified.removeValue(forKey: destination)
+        guard BackupVolume.independent(source, destination),
+              let transaction = try? ArchiveTransaction(destination, readOnly: true),
+              let receipt = try? transaction.loadReceipt(), receipt.exclusions.isEmpty, receipt.reservations == 0,
+              let id = try? BackupFileIdentity.read(source), let volume = try? BackupVolume.identity(at: destination) else { return false }
+        qualified[destination] = Qualification(generation: receipt.generation, source: id, volume: volume)
         return true
     }
-    
-    // Calculer la taille d'un dossier ou fichier (nonisolated pour ne pas bloquer l'acteur)
+
+    func trashSourceIfFullyVerified(_ source: URL, destinations: [URL], restorationConfirmed: Bool = false,
+                                    rate: Int64? = nil, checkPause: @escaping @Sendable () async throws -> Void = {},
+                                    status: @escaping @Sendable (BackupTransferStatus) -> Void = { _ in }) async throws {
+        guard restorationConfirmed else { throw BackupIssue("Confirmer la restauration du montage avant la corbeille.") }
+        try await BackupTransferGate.shared.acquire()
+        do {
+            try await verifyAndTrash(source, destinations: destinations, rate: rate, checkPause: checkPause, status: status)
+            await BackupTransferGate.shared.release()
+        } catch {
+            await BackupTransferGate.shared.release()
+            throw error
+        }
+    }
+
+    private func verifyAndTrash(_ source: URL, destinations: [URL], rate: Int64?,
+                                checkPause: @escaping @Sendable () async throws -> Void,
+                                status: @escaping @Sendable (BackupTransferStatus) -> Void) async throws {
+        let inventory = try BackupInventory.read(at: source, excluding: [], gentle: rate != nil)
+        guard source.standardizedFileURL.pathComponents.count >= 4, inventory.identity.isDirectory,
+              !destinations.isEmpty, try source.resourceValues(forKeys: [.isVolumeKey]).isVolume == false,
+              try BackupFileIdentity.read(source) == inventory.identity else { throw BackupEngineError.invalidPath(source.path) }
+        var leases: [ArchiveTransaction] = []
+        defer { withExtendedLifetime(leases) {} }
+        var guards: [BackupInventory] = []
+        for destination in destinations {
+            guard let expected = qualified[destination], expected.source == inventory.identity,
+                  try BackupVolume.identity(at: destination) == expected.volume,
+                  BackupVolume.independent(source, destination) else { throw BackupIssue("Support indépendant non confirmé. Original conservé.") }
+            let lease = try ArchiveTransaction(destination, readOnly: true)
+            leases.append(lease)
+            let receipt = try lease.loadReceipt()
+            guard receipt.generation == expected.generation, receipt.reservations == 0, receipt.exclusions.isEmpty else { throw BackupEngineError.verificationFailed(destination) }
+            let archived = try BackupInventory.read(at: destination, excluding: [], gentle: rate != nil)
+            try await receipt.verify(at: destination, checkPause: checkPause, rate: rate, status: status)
+            try await receipt.verify(at: source, sourceInventory: inventory, checkPause: checkPause, rate: rate, status: status)
+            guards.append(archived)
+        }
+        for archived in guards { try archived.validateUnchanged(excluding: [], gentle: rate != nil) }
+        try inventory.validateUnchanged(excluding: [], gentle: rate != nil)
+        try Task.checkCancellation()
+        try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+        for destination in destinations { qualified.removeValue(forKey: destination) }
+    }
+
+    func verifyArchive(at destination: URL, receiptURL: URL?, rate: Int64?,
+                       checkPause: @escaping @Sendable () async throws -> Void,
+                       status: @escaping @Sendable (BackupTransferStatus) -> Void) async throws -> ArchiveReceipt {
+        try await BackupTransferGate.shared.acquire()
+        do {
+            var receipt: ArchiveReceipt
+            var lease: ArchiveTransaction?
+            defer { withExtendedLifetime(lease) {} }
+            let managed = FileManager.default.fileExists(atPath: ArchiveTransaction.stateURL(for: destination).path)
+            if let receiptURL, !managed {
+                receipt = try JSONDecoder().decode(ArchiveReceipt.self, from: Data(contentsOf: receiptURL))
+            } else {
+                lease = try ArchiveTransaction(destination, readOnly: true)
+                receipt = try lease!.loadReceipt()
+            }
+            let added = try await receipt.verify(at: destination, checkPause: checkPause,
+                reportAddedAccessGrants: true, rate: rate, status: status)
+            receipt.reservations += added
+            receipt.accessGrantObserved = added > 0
+            await BackupTransferGate.shared.release()
+            return receipt
+        } catch {
+            await BackupTransferGate.shared.release()
+            throw error
+        }
+    }
+
     nonisolated func calculateSize(at url: URL, excludedRootFolders: [String] = []) -> Int64 {
-        let fileManager = FileManager.default
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        
-        if isDir.boolValue {
-            let normalizedURL = url.standardizedFileURL.resolvingSymlinksInPath()
-            var size: Int64 = 0
-            guard let enumerator = fileManager.enumerator(at: normalizedURL, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: []) else { return 0 }
-            
-            while let fileURL = enumerator.nextObject() as? URL {
-                if !excludedRootFolders.isEmpty {
-                    let cleanPath = relativePath(of: fileURL, from: normalizedURL)
-                    
-                    if excludedRootFolders.contains(where: { cleanPath == $0 || cleanPath.hasPrefix($0 + "/") }) {
-                        let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
-                        if values?.isDirectory == true {
-                            enumerator.skipDescendants()
-                        }
-                        continue
-                    }
-                }
-                
-                if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]),
-                   values.isDirectory != true,
-                   let fileSize = values.fileSize {
-                    size += Int64(fileSize)
-                }
-            }
-            return size
-        } else {
-            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]), let fileSize = values.fileSize {
-                return Int64(fileSize)
-            }
-            return 0
+        (try? BackupInventory.read(at: url, excluding: excludedRootFolders).bytes) ?? 0
+    }
+
+    nonisolated func copyItemAndVerify(
+        from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = [],
+        checkPause: @escaping @Sendable () async throws -> Void = {},
+        statusCallback: @escaping @Sendable (BackupTransferStatus) -> Void = { _ in },
+        warningCallback: @escaping @Sendable (String) -> Void = { _ in },
+        metricsCallback: @escaping @Sendable (BackupTransferMetrics) -> Void = { _ in },
+        ioBytesPerSecond: Int64? = nil, expected: DestinationExpectation? = nil,
+        progressCallback: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> Bool {
+        try await BackupTransferGate.shared.acquire()
+        do {
+            let result = try await BackupTransferEngine(checkPause: checkPause, status: statusCallback, progress: progressCallback,
+                warning: warningCallback, metrics: metricsCallback, ioBytesPerSecond: ioBytesPerSecond)
+                .transfer(from: sourceURL, to: destinationURL, merge: false, exclusions: excludedRootFolders, expected: expected)
+            await BackupTransferGate.shared.release()
+            return result
+        } catch {
+            await BackupTransferGate.shared.release()
+            throw error
         }
     }
-    
-    // Copier un élément et vérifier sa taille (nonisolated pour permettre le polling)
-    nonisolated func copyItemAndVerify(from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = [], checkPause: @escaping @Sendable () async throws -> Void = {}, progressCallback: @escaping @Sendable (Int64, Int64) -> Void) async throws -> Bool {
-        if !excludedRootFolders.isEmpty {
-            // Si des dossiers sont exclus, on utilise l'algorithme de fusion (qui gère l'itération) sur une destination vide
-            let fileManager = FileManager.default
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-            return try await mergeItemAndVerify(from: sourceURL, to: destinationURL, excludedRootFolders: excludedRootFolders, checkPause: checkPause, progressCallback: progressCallback)
+
+    nonisolated func mergeItemAndVerify(
+        from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = [],
+        checkPause: @escaping @Sendable () async throws -> Void = {},
+        statusCallback: @escaping @Sendable (BackupTransferStatus) -> Void = { _ in },
+        warningCallback: @escaping @Sendable (String) -> Void = { _ in },
+        metricsCallback: @escaping @Sendable (BackupTransferMetrics) -> Void = { _ in },
+        ioBytesPerSecond: Int64? = nil, expected: DestinationExpectation? = nil,
+        progressCallback: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> Bool {
+        try await BackupTransferGate.shared.acquire()
+        do {
+            let result = try await BackupTransferEngine(checkPause: checkPause, status: statusCallback, progress: progressCallback,
+                warning: warningCallback, metrics: metricsCallback, ioBytesPerSecond: ioBytesPerSecond)
+                .transfer(from: sourceURL, to: destinationURL, merge: true, exclusions: excludedRootFolders, expected: expected)
+            await BackupTransferGate.shared.release()
+            return result
+        } catch {
+            await BackupTransferGate.shared.release()
+            throw error
         }
-        
-        let fileManager = FileManager.default
-        
-        if fileManager.fileExists(atPath: destinationURL.path) {
-            try fileManager.removeItem(at: destinationURL)
-        }
-        
-        // Créer les dossiers parents si nécessaire
-        let parentURL = destinationURL.deletingLastPathComponent()
-        if !fileManager.fileExists(atPath: parentURL.path) {
-            try fileManager.createDirectory(at: parentURL, withIntermediateDirectories: true, attributes: nil)
-        }
-        
-        return try await mergeItemAndVerify(from: sourceURL, to: destinationURL, excludedRootFolders: excludedRootFolders, checkPause: checkPause, progressCallback: progressCallback)
     }
-    
-    // Fusionner deux dossiers (nonisolated pour permettre le polling)
-    nonisolated func mergeItemAndVerify(from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = [], checkPause: @escaping @Sendable () async throws -> Void = {}, progressCallback: @escaping @Sendable (Int64, Int64) -> Void) async throws -> Bool {
-        let fileManager = FileManager.default
-        let sourceSize = calculateSize(at: sourceURL, excludedRootFolders: excludedRootFolders)
-        
-        let pollingTask = Task {
-            while !Task.isCancelled {
-                let destSize = self.calculateSize(at: destinationURL, excludedRootFolders: excludedRootFolders)
-                progressCallback(destSize, sourceSize)
-                try? await Task.sleep(nanoseconds: 500_000_000)
+
+    /// Explicit read-only audit, never used by collision detection or normal copy.
+    nonisolated func destinationContainsVerifiedCopy(from sourceURL: URL, to destinationURL: URL,
+                                                     excludedRootFolders: [String] = []) -> Bool {
+        guard let inventory = try? BackupInventory.read(at: sourceURL, excluding: excludedRootFolders),
+              let guardrail = try? BackupDestinationGuard(source: sourceURL, destination: destinationURL),
+              (try? guardrail.validate()) != nil,
+              let destinationIdentity = try? BackupFileIdentity.read(guardrail.root),
+              destinationIdentity.isDirectory == inventory.identity.isDirectory else { return false }
+        let fm = FileManager.default
+        let included = Set(inventory.entries.map(\.path))
+        for entry in inventory.entries {
+            if Task.isCancelled { return false }
+            let target = entry.path.isEmpty ? guardrail.root : guardrail.root.appendingPathComponent(entry.path)
+            guard let identity = try? BackupFileIdentity.read(target) else { return false }
+            if entry.identity.isDirectory {
+                guard identity.isDirectory, let metadata = try? ArchiveMetadata.read(entry.url), metadata == (try? ArchiveMetadata.read(target)) else { return false }
+            } else if entry.identity.isLink {
+                guard let link = try? ArchivedLink(entry: entry, root: inventory.root, included: included), identity.isLink, (try? fm.destinationOfSymbolicLink(atPath: target.path)) == link.target else { return false }
+            } else {
+                guard identity.isRegular, identity.size == entry.bytes, let metadata = try? ArchiveMetadata.read(entry.url), (try? ArchiveMetadata.read(target)) == metadata,
+                      (try? guardrail.validateChild(target)) != nil,
+                      fm.contentsEqual(atPath: entry.url.path, andPath: target.path) else { return false }
             }
         }
-        
-        try await Task.detached {
-            var isDir: ObjCBool = false
-            if !fileManager.fileExists(atPath: sourceURL.path, isDirectory: &isDir) { return }
-            
-            if !isDir.boolValue {
-                // C'est un simple fichier
-                if fileManager.fileExists(atPath: destinationURL.path) {
-                    if fileManager.contentsEqual(atPath: sourceURL.path, andPath: destinationURL.path) {
-                        return // Fichier identique, on ignore
-                    }
-                    try fileManager.removeItem(at: destinationURL)
-                }
-                try fileManager.copyItem(at: sourceURL, to: destinationURL)
-                return
-            }
-            
-            // C'est un dossier, on parcours
-            if !fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
-            }
-            
-            let normalizedSourceURL = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
-            guard let enumerator = fileManager.enumerator(at: normalizedSourceURL, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: []) else { return }
-            
-            while let fileURL = enumerator.nextObject() as? URL {
-                try Task.checkCancellation()
-                try await checkPause()
-                let cleanRelativePath = self.relativePath(of: fileURL, from: normalizedSourceURL)
-                let destItemURL = destinationURL.appendingPathComponent(cleanRelativePath)
-                
-                if !excludedRootFolders.isEmpty && excludedRootFolders.contains(where: { cleanRelativePath == $0 || cleanRelativePath.hasPrefix($0 + "/") }) {
-                    let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
-                    if values?.isDirectory == true {
-                        // Créer le dossier vide à la destination pour préserver la structure
-                        if !fileManager.fileExists(atPath: destItemURL.path) {
-                            try? fileManager.createDirectory(at: destItemURL, withIntermediateDirectories: true, attributes: nil)
-                        }
-                        enumerator.skipDescendants() // On saute tout le contenu
-                    }
-                    continue
-                }
-                
-                let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-                if values?.isDirectory == true {
-                    if !fileManager.fileExists(atPath: destItemURL.path) {
-                        try fileManager.createDirectory(at: destItemURL, withIntermediateDirectories: true, attributes: nil)
-                    }
-                } else {
-                    if fileManager.fileExists(atPath: destItemURL.path) {
-                        if fileManager.contentsEqual(atPath: fileURL.path, andPath: destItemURL.path) {
-                            continue // Identique, on passe au suivant
-                        }
-                        try fileManager.removeItem(at: destItemURL)
-                    }
-                    try fileManager.copyItem(at: fileURL, to: destItemURL)
-                }
-            }
-        }.value
-        
-        pollingTask.cancel()
-        progressCallback(sourceSize, sourceSize)
-        
+        return (try? inventory.validateUnchanged(excluding: excludedRootFolders)) != nil
+    }
+
+    nonisolated func itemsAreEquivalent(from sourceURL: URL, to destinationURL: URL,
+                                       excludedRootFolders: [String] = []) -> Bool {
+        guard let a = try? BackupInventory.read(at: sourceURL, excluding: excludedRootFolders),
+              let b = try? BackupInventory.read(at: destinationURL, excluding: excludedRootFolders),
+              Set(a.entries.map(\.path)) == Set(b.entries.map(\.path)) else { return false }
         return destinationContainsVerifiedCopy(from: sourceURL, to: destinationURL, excludedRootFolders: excludedRootFolders)
     }
 
-    /// Compare l'arborescence et le contenu réel de chaque fichier.
-    /// Les dossiers exclus de l'archive sont ignorés des deux côtés.
-    nonisolated func itemsAreEquivalent(from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = []) -> Bool {
-        let fileManager = FileManager.default
-        var sourceIsDirectory: ObjCBool = false
-        var destinationIsDirectory: ObjCBool = false
-
-        guard fileManager.fileExists(atPath: sourceURL.path, isDirectory: &sourceIsDirectory),
-              fileManager.fileExists(atPath: destinationURL.path, isDirectory: &destinationIsDirectory),
-              sourceIsDirectory.boolValue == destinationIsDirectory.boolValue else {
-            return false
-        }
-
-        if !sourceIsDirectory.boolValue {
-            return fileManager.contentsEqual(atPath: sourceURL.path, andPath: destinationURL.path)
-        }
-
-        guard let sourceSnapshot = directorySnapshot(at: sourceURL, excludedRootFolders: excludedRootFolders),
-              let destinationSnapshot = directorySnapshot(at: destinationURL, excludedRootFolders: excludedRootFolders),
-              sourceSnapshot.files == destinationSnapshot.files,
-              sourceSnapshot.directories == destinationSnapshot.directories else {
-            return false
-        }
-
-        return fileContentsMatch(
-            sourceURL: sourceURL,
-            destinationURL: destinationURL,
-            relativePaths: sourceSnapshot.files
-        )
-    }
-
-    /// Vérifie que tous les fichiers et dossiers sources sont présents et identiques.
-    /// Les éléments supplémentaires de la destination sont autorisés lors d'une complétion.
-    nonisolated func destinationContainsVerifiedCopy(from sourceURL: URL, to destinationURL: URL, excludedRootFolders: [String] = []) -> Bool {
-        let fileManager = FileManager.default
-        var sourceIsDirectory: ObjCBool = false
-        var destinationIsDirectory: ObjCBool = false
-
-        guard fileManager.fileExists(atPath: sourceURL.path, isDirectory: &sourceIsDirectory),
-              fileManager.fileExists(atPath: destinationURL.path, isDirectory: &destinationIsDirectory),
-              sourceIsDirectory.boolValue == destinationIsDirectory.boolValue else {
-            return false
-        }
-
-        if !sourceIsDirectory.boolValue {
-            return fileManager.contentsEqual(atPath: sourceURL.path, andPath: destinationURL.path)
-        }
-
-        guard let sourceSnapshot = directorySnapshot(at: sourceURL, excludedRootFolders: excludedRootFolders),
-              let destinationSnapshot = directorySnapshot(at: destinationURL, excludedRootFolders: excludedRootFolders),
-              sourceSnapshot.files.isSubset(of: destinationSnapshot.files),
-              sourceSnapshot.directories.isSubset(of: destinationSnapshot.directories) else {
-            return false
-        }
-
-        return fileContentsMatch(
-            sourceURL: sourceURL,
-            destinationURL: destinationURL,
-            relativePaths: sourceSnapshot.files
-        )
-    }
-
-    private nonisolated func fileContentsMatch(sourceURL: URL, destinationURL: URL, relativePaths: Set<String>) -> Bool {
-        let fileManager = FileManager.default
-        for relativePath in relativePaths {
-            let sourceFile = sourceURL.appendingPathComponent(relativePath)
-            let destinationFile = destinationURL.appendingPathComponent(relativePath)
-            if !fileManager.contentsEqual(atPath: sourceFile.path, andPath: destinationFile.path) {
-                return false
-            }
-        }
-        return true
-    }
-
-    private nonisolated func directorySnapshot(at rootURL: URL, excludedRootFolders: [String]) -> DirectorySnapshot? {
-        let fileManager = FileManager.default
-        var enumerationFailed = false
-        let normalizedRootURL = rootURL.standardizedFileURL.resolvingSymlinksInPath()
-        guard let enumerator = fileManager.enumerator(
-            at: normalizedRootURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [],
-            errorHandler: { _, _ in
-                enumerationFailed = true
-                return false
-            }
-        ) else { return nil }
-
-        var snapshot = DirectorySnapshot()
-
-        while let itemURL = enumerator.nextObject() as? URL {
-            let relativePath = relativePath(of: itemURL, from: normalizedRootURL)
-            let isExcluded = excludedRootFolders.contains { relativePath == $0 || relativePath.hasPrefix($0 + "/") }
-            let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey])
-
-            if isExcluded {
-                if values?.isDirectory == true { enumerator.skipDescendants() }
-                continue
-            }
-
-            if values?.isDirectory == true {
-                snapshot.directories.insert(relativePath)
-            } else {
-                snapshot.files.insert(relativePath)
-            }
-        }
-
-        return enumerationFailed ? nil : snapshot
-    }
-
-    private nonisolated func relativePath(of itemURL: URL, from rootURL: URL) -> String {
-        let rootComponents = rootURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents
-        let itemComponents = itemURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents
-        guard itemComponents.starts(with: rootComponents) else { return itemURL.lastPathComponent }
-        return itemComponents.dropFirst(rootComponents.count).joined(separator: "/")
-    }
-    
-    // Vider le contenu d'un dossier
-    func emptyDirectory(at url: URL) throws {
-        let contents = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [])
-        for item in contents {
-            try fileManager.removeItem(at: item)
+    func measuredSize(at url: URL) async throws -> Int64 {
+        try await BackupTransferGate.shared.acquire()
+        do {
+            let size = try BackupInventory.read(at: url, excluding: [], gentle: true).bytes
+            await BackupTransferGate.shared.release()
+            return size
+        } catch {
+            await BackupTransferGate.shared.release()
+            throw error
         }
     }
-    
-    // Créer un dossier si inexistant
-    func createDirectoryIfNeeded(at url: URL) throws {
-        if !fileManager.fileExists(atPath: url.path) {
-            try fileManager.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-        }
-    }
-    
-    // Scanner les projets avec la nomenclature configurée
-    func scanForProjects(at sourceURL: URL, format: ProjectNamingFormat) throws -> [VideoProject] {
+
+    func scanForProjects(at sourceURL: URL, format: ProjectNamingFormat) throws -> (projects: [VideoProject], omitted: Int, issues: [String]) {
+        let fm = FileManager.default
+        let contents = try fm.contentsOfDirectory(at: sourceURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
         var projects: [VideoProject] = []
-        let contents = try fileManager.contentsOfDirectory(at: sourceURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-        
+        var omitted = 0
+        var issues: [String] = []
         for item in contents {
-            let dirValues = try? item.resourceValues(forKeys: [.isDirectoryKey])
-            if dirValues?.isDirectory == true {
-                let name = item.lastPathComponent
-                let components = name.components(separatedBy: format.separator)
-                
-                if components.count >= 2 {
-                    let clientName: String
-                    let projectName: String
-                    
-                    switch format {
-                    case .client_project, .clientDashProject:
-                        clientName = components[0].trimmingCharacters(in: CharacterSet.whitespaces)
-                        projectName = components.dropFirst().joined(separator: format.separator).trimmingCharacters(in: CharacterSet.whitespaces)
-                    case .project_client, .projectDashClient:
-                        clientName = components.last!.trimmingCharacters(in: CharacterSet.whitespaces)
-                        projectName = components.dropLast().joined(separator: format.separator).trimmingCharacters(in: CharacterSet.whitespaces)
-                    }
-                    
-                    let size = calculateSize(at: item)
-                    
-                    projects.append(VideoProject(url: item, clientName: clientName, projectName: projectName, totalSize: size, isSelected: true))
-                }
+            try Task.checkCancellation()
+            guard let id = try? BackupFileIdentity.read(item) else { issues.append("Inaccessible : " + item.lastPathComponent); continue }
+            guard id.isDirectory else { continue }
+            let components = item.lastPathComponent.components(separatedBy: format.separator)
+            guard components.count >= 2 else { omitted += 1; continue }
+            let client: String
+            let name: String
+            switch format {
+            case .client_project, .clientDashProject:
+                client = components[0].trimmingCharacters(in: .whitespaces)
+                name = components.dropFirst().joined(separator: format.separator).trimmingCharacters(in: .whitespaces)
+            case .project_client, .projectDashClient:
+                client = components.last!.trimmingCharacters(in: .whitespaces)
+                name = components.dropLast().joined(separator: format.separator).trimmingCharacters(in: .whitespaces)
             }
+            guard !client.isEmpty, !name.isEmpty, client != ".", client != "..", name != ".", name != ".." else { omitted += 1; continue }
+            projects.append(VideoProject(url: item, clientName: client, projectName: name, totalSize: nil, isSelected: true))
         }
-        return projects
+        return (projects, omitted, issues)
     }
 }

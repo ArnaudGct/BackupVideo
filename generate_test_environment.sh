@@ -1,14 +1,14 @@
 #!/bin/bash
+set -euo pipefail
 
 # Configuration
-TEST_DIR="$HOME/Desktop/BackupVideo_Tests"
+TEST_DIR="$(mktemp -d /private/tmp/BackupVideo_Tests.XXXXXX)"
 SOURCE_DIR="$TEST_DIR/Source"
 DEST_RENDUS="$TEST_DIR/Destination_Rendus"
 DEST_ARCHIVES="$TEST_DIR/Destination_Archives"
 DEST_RUSHS="$TEST_DIR/Destination_Rushs"
 
-# Clean previous tests
-rm -rf "$TEST_DIR"
+# Each invocation owns a new disposable directory; never erase previous data.
 mkdir -p "$SOURCE_DIR" "$DEST_RENDUS" "$DEST_ARCHIVES" "$DEST_RUSHS"
 
 # Create fake projects

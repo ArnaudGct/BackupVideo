@@ -32,3 +32,11 @@ DerivedData/
 Package.resolved
 
 Gemini_Generated_Image_*.png
+
+Releases/
+
+Essai/
+
+# Dossiers de travail, audits et captures réservés au Mac
+/Docs/
+/AGENTS.md

@@ -3,89 +3,70 @@ import SwiftUI
 struct BackupReportView: View {
     @Bindable var viewModel: BackupViewModel
     let report: BackupReport
-    
+    @Binding var restoreTests: Set<UUID>
+    @ViewState private var cleanup = false
+    private var candidates: [BackupReport.ProjectResult] { report.results.filter { $0.sourceCleanupEligible } }
+
     var body: some View {
-        VStack(spacing: 20) {
-            
-            // Header
-            VStack(spacing: 8) {
-                Image(systemName: report.allSuccessful ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 48))
-                    .foregroundColor(report.allSuccessful ? .green : .orange)
-                
-                Text(report.allSuccessful ? "Sauvegarde Terminée avec Succès" : "Sauvegarde Terminée (Avec des Erreurs)")
-                    .font(.title)
-                    .fontWeight(.bold)
-            }
-            .padding(.top)
-            
-            // Results List
-            List(report.results) { result in
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .foregroundColor(result.success ? .green : .red)
-                        .font(.title2)
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(result.project.projectName)
-                            .font(.headline)
-                        
-                        if result.success {
-                            Text("Copié vers : \(result.destinations.joined(separator: ", "))")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                        } else {
-                            Text(result.errorDescription ?? "Erreur inconnue")
-                                .font(.subheadline)
-                                .foregroundColor(.red)
-                        }
-                    }
-                    Spacer()
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Dernière sauvegarde").font(Studio.font(13, .medium)).foregroundStyle(.secondary)
+            ForEach(report.results) { result in
+                HStack(spacing: 8) {
+                    Image(systemName: result.success && result.warnings.isEmpty ? "checkmark.circle" : "exclamationmark.circle")
+                        .foregroundStyle(result.success && result.warnings.isEmpty ? Studio.link : Color.orange)
+                    Text(result.project.projectName).font(Studio.font(21, .semibold))
                 }
-                .padding(.vertical, 4)
-            }
-            .listStyle(.inset(alternatesRowBackgrounds: true))
-            .frame(minHeight: 250)
-            .cornerRadius(8)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
-            
-            // Action Buttons
-            if viewModel.config.deleteOriginalProject && !report.successfulProjects.isEmpty {
-                VStack(spacing: 8) {
-                    Text("Attention, l'option de suppression des sources est activée.")
-                        .font(.headline)
-                        .foregroundColor(.red)
-                    Text("Voulez-vous supprimer définitivement les dossiers sources originaux des \(report.successfulProjects.count) projets copiés avec succès ? (Cette action est irréversible)")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                    
-                    HStack(spacing: 16) {
-                        Button("Annuler (Garder les originaux)") {
-                            viewModel.closeReport()
+                if let message = result.errorDescription { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
+                ForEach(result.published, id: \.destination) { job in
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionTitle(job.section == .archive
+                                     ? (job.fullArchive ? "Archive intégrale" : "Archive avec exclusions")
+                                     : "Copie séparée · " + job.label)
+                        Text(result.warnings.isEmpty ? "Copie vérifiée" : "Transfert avec réserves").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text(job.receptionName).font(Studio.font(13, .medium)).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .leading).help(job.receptionName)
+                            DiskPath(url: job.destination)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                        
-                        Button("Confirmer et Supprimer les Originaux") {
-                            viewModel.confirmDeletionAndFinish()
+                        if !job.exclusions.isEmpty { Text("Exclus · " + job.exclusions.joined(separator: ", ")).foregroundStyle(.secondary) }
+                        HStack(spacing: 8) {
+                            Button { viewModel.verifyArchive(at: job.destination) } label: { Label("Vérifier", systemImage: "checkmark.shield") }
+                                .buttonStyle(StudioButton(primary: true)).accessibilityLabel("Vérifier cette copie")
+                            Button { NSWorkspace.shared.activateFileViewerSelecting([job.destination]) } label: {
+                                Label("Ouvrir dans le Finder", systemImage: "folder")
+                            }.buttonStyle(StudioButton(primary: false)).accessibilityLabel("Ouvrir dans le Finder")
+                            Button("Exporter le manifeste…") { viewModel.exportManifest(for: job.destination) }
+                                .buttonStyle(StudioButton(primary: false))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.large)
-                    }
-                    .padding(.top, 8)
+                    }.disabled(viewModel.progress.isRunning).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Studio.panel, in: RoundedRectangle(cornerRadius: 6))
                 }
-            } else {
-                Button("Terminer") {
-                    viewModel.closeReport()
+                ForEach(Array(result.warnings.enumerated()), id: \.offset) { _, warning in
+                    Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .padding(.top, 8)
+                if result.fullArchive && result.success {
+                    Toggle("J’ai rouvert ce montage et testé un export, sources hors ligne.", isOn: Binding(get: {
+                        restoreTests.contains(result.id)
+                    }, set: { value in
+                        if value { restoreTests.insert(result.id) } else { restoreTests.remove(result.id) }
+                    }))
+                    Text(restoreTests.contains(result.id) ? "Essai de restauration confirmé pour ce montage." : "Pour cet essai, ouvrez une copie de travail de l’archive. Adobe peut écrire son journal à côté du projet.")
+                        .font(Studio.font(13)).foregroundStyle(.secondary)
+                }
+                if viewModel.config.deleteOriginalProject && !result.sourceCleanupEligible {
+                    Text("Original conservé. La copie intégrale sans réserve et l’indépendance physique des supports sont requises.")
+                        .font(Studio.font(13)).foregroundStyle(.secondary)
+                }
+                Divider()
             }
-        }
-        .padding(24)
-        .frame(width: 600, height: 500)
+            if !candidates.isEmpty {
+                Button("Examiner la mise à la corbeille…") { cleanup = true }
+                    .buttonStyle(StudioButton(primary: false)).disabled(!candidates.allSatisfy { restoreTests.contains($0.id) })
+            }
+        }.alert("Vérifier puis déplacer les originaux ?", isPresented: $cleanup) {
+            Button("Conserver les originaux", role: .cancel) {}
+            Button("Vérifier et déplacer à la corbeille", role: .destructive) {
+                viewModel.confirmDeletionAndFinish(restorationConfirmed: candidates.allSatisfy { restoreTests.contains($0.id) })
+            }
+        } message: { Text(candidates.map { $0.project.url.path }.joined(separator: "\n") + "\nChaque source et sa destination seront comparées à nouveau avant le déplacement.") }
     }
 }

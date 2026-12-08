@@ -1,99 +1,86 @@
 import Foundation
 
-class BookmarkManager {
+final class BookmarkManager {
     static let shared = BookmarkManager()
-    private let userDefaults = UserDefaults.standard
-    private let bookmarksKey = "BackupVideo_Bookmarks"
-    
-    private var bookmarks: [String: Any] = [:]
-    
+    private let defaults = UserDefaults.standard
+    private let legacyKey = "BackupVideo_Bookmarks"
+    private var bookmarks: [String: Any]
+    private var volumes: [String: String]
+
     private init() {
-        loadBookmarks()
+        bookmarks = defaults.dictionary(forKey: legacyKey) ?? [:]
+        volumes = defaults.dictionary(forKey: "selectedVolumeIdentities.v1") as? [String: String] ?? [:]
     }
-    
-    private func loadBookmarks() {
-        if let saved = userDefaults.dictionary(forKey: bookmarksKey) {
-            bookmarks = saved
+
+    // Only explicit selections or successfully resolved bookmarks establish trust.
+    func rememberSelection(_ url: URL) {
+        let key = url.standardizedFileURL.path
+        if let value = try? BackupVolume.identity(at: url) { volumes[key] = value }
+        defaults.set(volumes, forKey: "selectedVolumeIdentities.v1")
+    }
+
+    func validateSelection(_ url: URL) throws {
+        let key = url.standardizedFileURL.path
+        guard (try? BackupFileIdentity.read(url).isDirectory) == true,
+              let expected = volumes[key], (try? BackupVolume.identity(at: url)) == expected else {
+            throw BackupIssue("Resélectionner le dossier pour confirmer son volume : \(url.path)")
         }
     }
-    
-    private func saveBookmarks() {
-        userDefaults.set(bookmarks, forKey: bookmarksKey)
-    }
-    
+
     func saveBookmark(for url: URL, key: String) {
-        do {
-            // Sans l'App Sandbox, on utilise un bookmark classique (sans security scope)
-            let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        if let data = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
             bookmarks[key] = data
-            saveBookmarks()
-        } catch {
-            print("Erreur de sauvegarde du bookmark pour \(url): \(error.localizedDescription)")
+            defaults.set(bookmarks, forKey: legacyKey)
         }
     }
-    
+
+    private func resolve(_ data: Data, oldPath: String?) -> URL? {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale),
+              let actual = try? BackupVolume.identity(at: url) else { return nil }
+        let expected = oldPath.flatMap { volumes[$0] } ?? volumes[url.standardizedFileURL.path]
+        guard expected == nil || expected == actual else { return nil }
+        rememberSelection(url)
+        return url
+    }
+
     func getURL(forKey key: String) -> URL? {
         guard let data = bookmarks[key] as? Data else { return nil }
-        
-        var isStale = false
-        do {
-            let url = try URL(resolvingBookmarkData: data, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &isStale)
-            if isStale {
-                saveBookmark(for: url, key: key)
-            }
-            return url
-        } catch {
-            print("Erreur de restauration du bookmark pour \(key): \(error.localizedDescription)")
-            return nil
-        }
+        return resolve(data, oldPath: nil)
     }
-    
+
     func saveBookmarks(for urls: [URL], key: String) {
-        var dataArray: [Data] = []
+        let previous = bookmarks[key + ".byPath"] as? [String: Data] ?? [:]
+        var result: [String: Data] = [:]
         for url in urls {
-            do {
-                let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-                dataArray.append(data)
-            } catch {
-                print("Erreur de sauvegarde du bookmark multiple pour \(url): \(error.localizedDescription)")
-            }
+            let path = url.standardizedFileURL.path
+            if (try? validateSelection(url)) != nil,
+               let data = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                result[path] = data
+            } else { result[path] = previous[path] }
         }
-        bookmarks[key] = dataArray
-        saveBookmarks()
+        bookmarks[key + ".byPath"] = result
+        defaults.set(bookmarks, forKey: legacyKey)
     }
-    
-    func getURLs(forKey key: String) -> [URL] {
-        guard let dataArray = bookmarks[key] as? [Data] else { return [] }
-        
-        var urls: [URL] = []
-        var needsResave = false
-        
-        for data in dataArray {
-            var isStale = false
-            do {
-                let url = try URL(resolvingBookmarkData: data, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &isStale)
-                if isStale {
-                    needsResave = true
-                }
-                urls.append(url)
-            } catch {
-                print("Erreur de restauration d'un bookmark multiple pour \(key): \(error.localizedDescription)")
-                needsResave = true
-            }
+
+    func restoredURLs(key: String, paths: [String]) -> [URL] {
+        let map = bookmarks[key + ".byPath"] as? [String: Data]
+        let legacy = bookmarks[key] as? [Data] ?? []
+        var seen = Set<String>()
+        var result: [URL] = []
+        func add(_ url: URL?) {
+            if let url, seen.insert(url.standardizedFileURL.path).inserted { result.append(url) }
         }
-        
-        if needsResave {
-            saveBookmarks(for: urls, key: key)
+        if paths.isEmpty, map == nil {
+            for data in legacy { add(resolve(data, oldPath: nil)) }
         }
-        
-        return urls
+        for (index, path) in paths.enumerated() {
+            let data = map?[path] ?? (map == nil && paths.count == legacy.count ? legacy[index] : nil)
+            add(data.flatMap { resolve($0, oldPath: path) } ?? URL(fileURLWithPath: path, isDirectory: true))
+        }
+        return result
     }
-    
-    func startAccessing(url: URL) -> Bool {
-        return true // Sandbox n'est pas utilisé
-    }
-    
-    func stopAccessing(url: URL) {
-        // Rien à faire sans Sandbox
-    }
+
+    func startAccessing(url: URL) -> Bool { true }
+    func stopAccessing(url: URL) {}
 }

@@ -16,8 +16,6 @@ private struct FolderConfigurationSnapshot {
     let customCategories: [CustomBackupCategory]
     let showRendersBackup: Bool
     let showRushBackup: Bool
-    let rendersFolderIsBackup: Bool
-    let rushFolderIsBackup: Bool
     let rendersDestinationURLs: [URL]
     let rushDestinationURLs: [URL]
     let projectsDestinationURLs: [URL]
@@ -35,6 +33,7 @@ private struct ArchiveExclusionOption: Identifiable {
 }
 
 struct InternalStructureConfigView: View {
+    var projectTitle: String? = nil
     @Binding var namingFormat: ProjectNamingFormat
     @Binding var rushFolderName: String
     @Binding var renderFolderName: String
@@ -43,8 +42,6 @@ struct InternalStructureConfigView: View {
     @Binding var customCategories: [CustomBackupCategory]
     @Binding var showRendersBackup: Bool
     @Binding var showRushBackup: Bool
-    @Binding var rendersFolderIsBackup: Bool
-    @Binding var rushFolderIsBackup: Bool
     @Binding var rendersDestinationURLs: [URL]
     @Binding var rushDestinationURLs: [URL]
     @Binding var projectsDestinationURLs: [URL]
@@ -62,10 +59,10 @@ struct InternalStructureConfigView: View {
     let onAddCustomDestination: (UUID) -> Void
     let onRemoveCustomDestination: (UUID, Int) -> Void
     let onPersistConfiguration: () -> Void
-    @State private var selectedPath: [String] = []
-    @State private var showFolderConfiguration = false
-    @State private var showDeleteConfirmation = false
-    @State private var configurationSnapshot: FolderConfigurationSnapshot?
+    @ViewState private var selectedPath: [String] = []
+    @ViewState private var showFolderConfiguration = false
+    @ViewState private var showDeleteConfirmation = false
+    @ViewState private var configurationSnapshot: FolderConfigurationSnapshot?
 
     private var rushPath: [String] { components(from: rushFolderName) }
     private var renderPath: [String] {
@@ -77,22 +74,31 @@ struct InternalStructureConfigView: View {
             + customCategories.map(\.pathComponents)
     }
     private var backupPaths: [[String]] {
-        (showRushBackup && rushFolderIsBackup ? [rushPath] : [])
-            + (showRendersBackup && rendersFolderIsBackup ? [renderPath] : [])
-            + customCategories.filter(\.isBackup).map(\.pathComponents)
+        (showRushBackup && enableRushBackup ? [rushPath] : [])
+            + (showRendersBackup && enableRendersBackup ? [renderPath] : [])
+            + customCategories.filter(\.isEnabled).map(\.pathComponents)
     }
     var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            folderBrowser
+            if projectTitle != nil { folderFields }
+        }
+    }
+
+    private var folderBrowser: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button { addChildCategory() } label: {
                     Label(selectedPath.isEmpty ? "Nouveau dossier" : "Nouveau sous-dossier", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(StudioButton(primary: false))
 
-                Button { beginFolderConfiguration() } label: {
-                    Label("Configurer", systemImage: "gearshape")
+                if projectTitle == nil {
+                    Button { beginFolderConfiguration() } label: {
+                        Label("Configurer", systemImage: "gearshape")
+                    }
+                    .buttonStyle(StudioButton(primary: false))
                 }
-                .buttonStyle(.borderless)
 
                 Spacer()
 
@@ -100,12 +106,12 @@ struct InternalStructureConfigView: View {
                     Button(role: .destructive) { requestDeletion() } label: {
                         Label("Supprimer", systemImage: "trash")
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(StudioButton(primary: false))
                     .foregroundColor(.red)
                     .help("Supprimer ce dossier")
                 }
             }
-            .frame(height: 28)
+            .frame(minHeight: 44)
             .padding(.horizontal, 8)
             .background(Color(nsColor: .controlBackgroundColor))
 
@@ -116,7 +122,7 @@ struct InternalStructureConfigView: View {
                     FinderColumn {
                         FinderClickableRow(
                             title: rootTitle,
-                            icon: "externaldrive.fill",
+                            icon: "folder.fill",
                             isSelected: selectedPath.isEmpty,
                             showChevron: true,
                             action: { selectedPath = [] }
@@ -137,27 +143,21 @@ struct InternalStructureConfigView: View {
                     }
                 }
             }
-            .frame(height: 120)
+            .frame(height: projectTitle == nil ? 120 : 92)
             .background(Color(nsColor: .textBackgroundColor))
 
         }
         .cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+        .onChange(of: leafPaths) { _, paths in
+            if !selectedPath.isEmpty && !paths.contains(where: { $0.starts(with: selectedPath) }) {
+                selectedPath = []
+            }
+        }
         .sheet(isPresented: $showFolderConfiguration) {
-            FolderConfigurationSheet(
-                isRoot: selectedPath.isEmpty,
-                path: selectedPath.isEmpty ? rootTitle : ([rootTitle] + selectedPath).joined(separator: " › "),
-                namingFormat: $namingFormat,
-                folderName: selectedFolderName,
-                isBackup: selectedFolderIsBackup,
-                isEnabled: selectedFolderIsEnabled,
-                destinationURLs: selectedDestinationURLs,
-                archiveExclusionOptions: archiveExclusionOptions,
-                onAddDestination: addSelectedDestination,
-                onRemoveDestination: removeSelectedDestination,
-                onCancel: cancelFolderConfiguration,
-                onSave: saveFolderConfiguration
-            )
+            FolderConfigurationSheet(fields: folderFields,
+                                     path: ([rootTitle] + selectedPath).joined(separator: " › "),
+                                     onCancel: cancelFolderConfiguration, onSave: saveFolderConfiguration)
         }
         .alert("Supprimer cette sauvegarde ?", isPresented: $showDeleteConfirmation) {
             Button("Annuler", role: .cancel) { }
@@ -167,13 +167,21 @@ struct InternalStructureConfigView: View {
         }
     }
 
+    private var folderFields: FolderConfigurationFields {
+        FolderConfigurationFields(isRoot: selectedPath.isEmpty, showsNamingFormat: projectTitle == nil,
+                                  namingFormat: $namingFormat, folderName: selectedFolderName,
+                                  shouldBackup: selectedFolderIsEnabled, destinationURLs: selectedDestinationURLs,
+                                  archiveExclusionOptions: archiveExclusionOptions,
+                                  onAddDestination: addSelectedDestination, onRemoveDestination: removeSelectedDestination)
+    }
+
     @ViewBuilder
     private func pathColumn(prefix: [String]) -> some View {
         FinderColumn {
             ForEach(children(of: prefix)) { child in
                 FinderClickableRow(
                     title: child.name,
-                    icon: backupPaths.contains(child.components) ? "externaldrive.fill" : "folder.fill",
+                    icon: "folder.fill",
                     isSelected: selectedPath == child.components,
                     showChevron: !children(of: child.components).isEmpty,
                     action: { selectedPath = child.components }
@@ -248,7 +256,7 @@ struct InternalStructureConfigView: View {
     private func addChildCategory() {
         let name = uniqueChildName()
         let path = selectedPath + [name]
-        customCategories.append(CustomBackupCategory(name: name, pathComponents: path, isBackup: false))
+        customCategories.append(CustomBackupCategory(name: name, pathComponents: path, isEnabled: false))
         selectedPath = path
     }
 
@@ -256,13 +264,13 @@ struct InternalStructureConfigView: View {
         if showRushBackup, selectedPath == rushPath {
             preserveParentFolder(of: rushPath)
             showRushBackup = false
-            rushFolderIsBackup = false
+            enableRushBackup = false
         }
 
         if showRendersBackup, selectedPath == renderPath {
             preserveParentFolder(of: renderPath)
             showRendersBackup = false
-            rendersFolderIsBackup = false
+            enableRendersBackup = false
         }
 
         customCategories.removeAll { $0.pathComponents.starts(with: selectedPath) }
@@ -281,36 +289,7 @@ struct InternalStructureConfigView: View {
         let parent = Array(path.dropLast())
         guard !parent.isEmpty,
               !customCategories.contains(where: { $0.pathComponents == parent }) else { return }
-        customCategories.append(CustomBackupCategory(name: parent.last ?? "Dossier", pathComponents: parent, isBackup: false))
-    }
-
-    private var selectedFolderIsBackup: Binding<Bool> {
-        Binding(
-            get: {
-                if showRushBackup, selectedPath == rushPath { return rushFolderIsBackup }
-                if showRendersBackup, selectedPath == renderPath { return rendersFolderIsBackup }
-                return customCategories.first(where: { $0.pathComponents == selectedPath })?.isBackup ?? false
-            },
-            set: { newValue in
-                if showRushBackup, selectedPath == rushPath {
-                    rushFolderIsBackup = newValue
-                    return
-                }
-                if showRendersBackup, selectedPath == renderPath {
-                    rendersFolderIsBackup = newValue
-                    return
-                }
-                if let index = customCategories.firstIndex(where: { $0.pathComponents == selectedPath }) {
-                    customCategories[index].isBackup = newValue
-                } else if !selectedPath.isEmpty {
-                    customCategories.append(CustomBackupCategory(
-                        name: selectedPath.last ?? "Dossier",
-                        pathComponents: selectedPath,
-                        isBackup: newValue
-                    ))
-                }
-            }
-        )
+        customCategories.append(CustomBackupCategory(name: parent.last ?? "Dossier", pathComponents: parent, isEnabled: false))
     }
 
     private var selectedFolderName: Binding<String> {
@@ -326,7 +305,7 @@ struct InternalStructureConfigView: View {
                 if selectedPath.isEmpty { return enableProjectsBackup }
                 if showRushBackup, selectedPath == rushPath { return enableRushBackup }
                 if showRendersBackup, selectedPath == renderPath { return enableRendersBackup }
-                return selectedCustomCategory?.isEnabled ?? true
+                return selectedCustomCategory?.isEnabled ?? false
             },
             set: { newValue in
                 if selectedPath.isEmpty { enableProjectsBackup = newValue; return }
@@ -366,39 +345,46 @@ struct InternalStructureConfigView: View {
     }
 
     private var archiveExclusionOptions: [ArchiveExclusionOption] {
-        var options: [ArchiveExclusionOption] = []
-
-        if showRushBackup && rushFolderIsBackup {
-            options.append(ArchiveExclusionOption(
-                id: "rushs",
-                folderPath: rushPath.joined(separator: " / "),
-                isExcluded: $deleteRushsInArchive
-            ))
+        var allPaths = Set<[String]>()
+        for leafPath in leafPaths {
+            guard !leafPath.isEmpty else { continue }
+            for depth in 1...leafPath.count {
+                allPaths.insert(Array(leafPath.prefix(depth)))
+            }
         }
 
-        if showRendersBackup && rendersFolderIsBackup {
-            options.append(ArchiveExclusionOption(
-                id: "renders",
-                folderPath: renderPath.joined(separator: " / "),
-                isExcluded: $deleteRendersInArchive
-            ))
-        }
-
-        for category in customCategories where category.isBackup {
-            let id = category.id
-            options.append(ArchiveExclusionOption(
-                id: id.uuidString,
-                folderPath: category.pathComponents.joined(separator: " / "),
-                isExcluded: Binding(
-                    get: { customCategories.first(where: { $0.id == id })?.excludeFromArchive ?? false },
-                    set: { value in
-                        guard let index = customCategories.firstIndex(where: { $0.id == id }) else { return }
-                        customCategories[index].excludeFromArchive = value
-                    }
+        return allPaths
+            .sorted { $0.joined(separator: "/").localizedStandardCompare($1.joined(separator: "/")) == .orderedAscending }
+            .map { path in
+                ArchiveExclusionOption(
+                    id: path.joined(separator: "\u{1F}"),
+                    folderPath: path.joined(separator: " / "),
+                    isExcluded: exclusionBinding(for: path)
                 )
-            ))
-        }
-        return options
+            }
+    }
+
+    private func exclusionBinding(for path: [String]) -> Binding<Bool> {
+        if showRushBackup, path == rushPath { return $deleteRushsInArchive }
+        if showRendersBackup, path == renderPath { return $deleteRendersInArchive }
+
+        return Binding(
+            get: {
+                customCategories.first(where: { $0.pathComponents == path })?.excludeFromArchive ?? false
+            },
+            set: { value in
+                if let index = customCategories.firstIndex(where: { $0.pathComponents == path }) {
+                    customCategories[index].excludeFromArchive = value
+                } else if value {
+                    customCategories.append(CustomBackupCategory(
+                        name: path.last ?? "Dossier",
+                        pathComponents: path,
+                        isEnabled: false,
+                        excludeFromArchive: true
+                    ))
+                }
+            }
+        )
     }
 
     private func addSelectedDestination() {
@@ -428,8 +414,6 @@ struct InternalStructureConfigView: View {
             customCategories: customCategories,
             showRendersBackup: showRendersBackup,
             showRushBackup: showRushBackup,
-            rendersFolderIsBackup: rendersFolderIsBackup,
-            rushFolderIsBackup: rushFolderIsBackup,
             rendersDestinationURLs: rendersDestinationURLs,
             rushDestinationURLs: rushDestinationURLs,
             projectsDestinationURLs: projectsDestinationURLs,
@@ -456,8 +440,6 @@ struct InternalStructureConfigView: View {
         customCategories = snapshot.customCategories
         showRendersBackup = snapshot.showRendersBackup
         showRushBackup = snapshot.showRushBackup
-        rendersFolderIsBackup = snapshot.rendersFolderIsBackup
-        rushFolderIsBackup = snapshot.rushFolderIsBackup
         rendersDestinationURLs = snapshot.rendersDestinationURLs
         rushDestinationURLs = snapshot.rushDestinationURLs
         projectsDestinationURLs = snapshot.projectsDestinationURLs
@@ -477,35 +459,27 @@ struct InternalStructureConfigView: View {
         showFolderConfiguration = false
     }
 
-    private var rootTitle: String { namingFormat.rawValue }
+    private var rootTitle: String { projectTitle ?? namingFormat.rawValue }
 }
 
 private struct FolderConfigurationSheet: View {
-    let isRoot: Bool
+    let fields: FolderConfigurationFields
     let path: String
-    @Binding var namingFormat: ProjectNamingFormat
-    @Binding var folderName: String
-    @Binding var isBackup: Bool
-    @Binding var isEnabled: Bool
-    @Binding var destinationURLs: [URL]
-    let archiveExclusionOptions: [ArchiveExclusionOption]
-    let onAddDestination: () -> Void
-    let onRemoveDestination: (Int) -> Void
     let onCancel: () -> Void
     let onSave: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: isRoot ? "externaldrive.fill" : (isBackup ? "externaldrive.fill" : "folder.fill"))
+                Image(systemName: "folder.fill")
                     .font(.system(size: 22))
-                    .foregroundColor(.accentColor)
+                    .foregroundStyle(Studio.link)
                     .frame(width: 34, height: 34)
-                    .background(Color.accentColor.opacity(0.12))
+                    .background(Studio.link.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isRoot ? "Configurer le dossier projet" : "Configurer le dossier")
+                    Text(fields.isRoot ? "Configurer le dossier projet" : "Configurer le dossier")
                         .font(.title3.weight(.semibold))
                     Text(path)
                         .font(.caption)
@@ -520,69 +494,7 @@ private struct FolderConfigurationSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if isRoot {
-                        LabeledContent("Format du dossier projet") {
-                            Picker("Format du dossier projet", selection: $namingFormat) {
-                                ForEach(ProjectNamingFormat.allCases) { format in
-                                    Text(format.rawValue).tag(format)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .frame(width: 180)
-                        }
-
-                        Text("Ce format est utilisé pour reconnaître les dossiers client et projet pendant le scan.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Divider()
-
-                        backupConfiguration
-
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Nettoyage de l’archive")
-                                .font(.headline)
-                            ForEach(archiveExclusionOptions) { option in
-                                Toggle("Exclure le dossier de sauvegarde « \(option.folderPath) »", isOn: option.isExcluded)
-                            }
-                            if archiveExclusionOptions.isEmpty {
-                                Text("Aucun dossier de sauvegarde à exclure.")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                            }
-                            Text("Ces options réduisent l’archive complète sans modifier les dossiers sources.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text("Nom du dossier")
-                                .font(.subheadline.weight(.semibold))
-                            TextField("Nom du dossier", text: $folderName)
-                                .textFieldStyle(.roundedBorder)
-                        }
-
-                        LabeledContent("Type du dossier") {
-                            Picker("Type du dossier", selection: $isBackup) {
-                                Text("Dossier").tag(false)
-                                Text("Sauvegarde").tag(true)
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .frame(width: 150)
-                        }
-
-                        if isBackup {
-                            Divider()
-                            backupConfiguration
-                        }
-                    }
-                }
-                .padding(20)
+                fields.padding(20)
             }
 
             Divider()
@@ -590,17 +502,79 @@ private struct FolderConfigurationSheet: View {
             HStack {
                 Spacer()
                 Button("Annuler", action: onCancel)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StudioButton(primary: false))
                     .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
                 Button("Enregistrer", action: onSave)
-                    .buttonStyle(.borderedProminent)
+                    .disabled((fields.shouldBackup && fields.destinationURLs.isEmpty) || (!fields.isRoot && fields.folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .buttonStyle(StudioButton(primary: true))
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
             }
             .padding(16)
         }
-        .frame(width: 500, height: isRoot ? 600 : (isBackup ? 560 : 340))
+        .frame(width: 500, height: fields.isRoot ? 600 : (fields.shouldBackup ? 520 : 340))
+    }
+}
+
+private struct FolderConfigurationFields: View {
+    let isRoot: Bool
+    let showsNamingFormat: Bool
+    @Binding var namingFormat: ProjectNamingFormat
+    @Binding var folderName: String
+    @Binding var shouldBackup: Bool
+    @Binding var destinationURLs: [URL]
+    let archiveExclusionOptions: [ArchiveExclusionOption]
+    let onAddDestination: () -> Void
+    let onRemoveDestination: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if isRoot {
+                if showsNamingFormat {
+                    LabeledContent("Format du dossier projet") {
+                        ValueChoice(prompt: "Format du dossier projet", icon: "folder", selection: $namingFormat, values: ProjectNamingFormat.allCases, name: { $0.rawValue })
+                        .frame(width: 180)
+                    }
+
+                    Text("Ce format est utilisé pour reconnaître les dossiers client et projet pendant le scan.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Divider()
+                }
+
+                backupConfiguration
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Dossiers exclus de l’archive")
+                        .font(.headline)
+                    ForEach(archiveExclusionOptions) { option in
+                        Toggle("Exclure le dossier « \(option.folderPath) »", isOn: option.isExcluded)
+                    }
+                    if archiveExclusionOptions.isEmpty {
+                        Text("Aucun dossier à exclure.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    Text("Ces options réduisent l’archive complète sans modifier les dossiers sources.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Nom du dossier")
+                        .font(.subheadline.weight(.semibold))
+                    TextField("Nom du dossier", text: $folderName)
+                        .textFieldStyle(StudioInput())
+                }
+
+                Divider()
+                backupConfiguration
+            }
+        }
     }
 
     @ViewBuilder
@@ -615,11 +589,12 @@ private struct FolderConfigurationSheet: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                Toggle("Activée", isOn: $isEnabled)
+                Toggle(isRoot ? "Sauvegarder l’archive" : "Sauvegarder ce dossier", isOn: $shouldBackup)
                     .toggleStyle(.switch)
             }
 
-            VStack(spacing: 8) {
+            if shouldBackup {
+                VStack(spacing: 8) {
                 if destinationURLs.isEmpty {
                     Text("Aucune destination sélectionnée")
                         .font(.subheadline)
@@ -632,8 +607,8 @@ private struct FolderConfigurationSheet: View {
                     ForEach(destinationURLs.indices, id: \.self) { index in
                         HStack(spacing: 10) {
                             Image(systemName: "externaldrive.fill")
-                                .foregroundColor(.accentColor)
-                            Text(destinationURLs[index].path)
+                                .foregroundStyle(Studio.link)
+                            DiskPath(url: destinationURLs[index])
                                 .font(.system(.caption, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -654,8 +629,15 @@ private struct FolderConfigurationSheet: View {
                     Label("Ajouter une destination", systemImage: "externaldrive.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .tint(.accentColor)
+                .buttonStyle(StudioButton(primary: false))
+                }
+            } else {
+                Text(isRoot
+                     ? "L’archive complète du projet ne sera pas sauvegardée."
+                     : "Ce dossier restera dans le projet, mais ne sera pas sauvegardé séparément.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -687,7 +669,7 @@ struct FinderClickableRow: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .foregroundColor(isSelected ? .white : .accentColor)
+                    .foregroundColor(isSelected ? .white : Studio.link)
                     .font(.system(size: 14))
                 Text(title)
                     .font(.system(size: 13))
@@ -702,7 +684,7 @@ struct FinderClickableRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(isSelected ? Color.accentColor : Color.clear)
+            .background(isSelected ? Studio.primary : Color.clear)
             .cornerRadius(6)
             .padding(.horizontal, 4)
         }
@@ -803,7 +785,7 @@ struct MultiPathSectionView<TrailingContent: View>: View {
                     Image(systemName: "folder.badge.plus")
                     Text("Ajouter")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(StudioButton(primary: false))
                 .buttonBorderShape(.capsule)
                 .disabled(!isEnabled.wrappedValue)
             }
@@ -873,7 +855,7 @@ struct PathRowView<TrailingContent: View>: View {
                 Image(systemName: "folder.badge.plus")
                 Text("Parcourir")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(StudioButton(primary: false))
             .buttonBorderShape(.capsule)
         }
     }

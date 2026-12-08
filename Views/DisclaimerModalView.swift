@@ -45,10 +45,10 @@ Veuillez toujours vérifier vos sauvegardes avant d'effacer vos projets originau
                 Text("J'ai lu et j'accepte")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
+            .buttonStyle(StudioButton(primary: true))
+
             .controlSize(.large)
         }
         .padding(32)

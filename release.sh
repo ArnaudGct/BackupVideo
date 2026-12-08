@@ -1,98 +1,68 @@
 #!/bin/bash
-set -e
-
-VERSION=$1
-
-if [ -z "$VERSION" ]; then
-    echo "Usage: ./release.sh <version> (e.g., ./release.sh 1.0.0)"
+set -euo pipefail
+cd "$(dirname "$0")"
+root=$(pwd)
+if [[ -z "${DEVELOPER_DIR:-}" ]] && ! xcrun --find swiftc >/dev/null 2>&1; then
+    export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+fi
+version=$(cat VERSION)
+case "${1:-}" in
+    --local) mode=local; suffix=interne.zip ;;
+    --stable-local) mode=stable-local; suffix=macOS.dmg ;;
+    "$version"|--public) mode=public; suffix=macOS.dmg ;;
+    *) echo "Usage : ./release.sh --local, --stable-local ou --public" >&2; exit 2 ;;
+esac
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    echo "La livraison exige une révision Git propre." >&2
     exit 1
 fi
-
-APP_NAME="BackupVideo"
-BUILD_DIR=".build/release"
-APP_BUNDLE="${APP_NAME}.app"
-CONTENTS="${APP_BUNDLE}/Contents"
-MAC_OS="${CONTENTS}/MacOS"
-RESOURCES="${CONTENTS}/Resources"
-DMG_STAGING="dmg_staging"
-DMG_NAME="${APP_NAME}-v${VERSION}.dmg"
-COMPATIBLE_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-
-if [ -d "$COMPATIBLE_SDK" ]; then
-    export SDKROOT="$COMPATIBLE_SDK"
-    echo "🧰 SDK de compilation : macOS 26.5 (compatible macOS 27)"
+if [[ "$mode" == public ]]; then
+    : "${DEVELOPER_ID_APPLICATION:?Identité Developer ID Application requise}"
+    : "${NOTARY_PROFILE:?Profil notarytool requis}"
 fi
-
-export CLANG_MODULE_CACHE_PATH="$(pwd)/.build/clang-module-cache"
-export SWIFTPM_MODULECACHE_OVERRIDE="$(pwd)/.build/swift-module-cache"
-mkdir -p "$CLANG_MODULE_CACHE_PATH" "$SWIFTPM_MODULECACHE_OVERRIDE"
-
-echo "⏳ Compilation du projet en mode Release..."
-swift build -c release
-
-echo "📦 Création du bundle macOS (.app)..."
-rm -rf "$APP_BUNDLE"
-mkdir -p "$MAC_OS"
-mkdir -p "$RESOURCES"
-
-cp "${BUILD_DIR}/${APP_NAME}" "$MAC_OS/"
-chmod +x "${MAC_OS}/${APP_NAME}"
-
-if command -v vtool >/dev/null 2>&1; then
-    PATCHED_EXECUTABLE="${MAC_OS}/${APP_NAME}.patched"
-    xcrun vtool \
-        -set-build-version macos 14.0 26.5 \
-        -replace \
-        -output "$PATCHED_EXECUTABLE" \
-        "${MAC_OS}/${APP_NAME}"
-    mv "$PATCHED_EXECUTABLE" "${MAC_OS}/${APP_NAME}"
-    chmod +x "${MAC_OS}/${APP_NAME}"
-    echo "🎨 Apparence native moderne activée"
+if [[ "$mode" != local ]]; then
+    git tag --points-at HEAD | grep -Fx "v$version" >/dev/null || { echo "Tag v$version requis." >&2; exit 1; }
 fi
-
-cp "AppIcon.icns" "$RESOURCES/"
-
-cat > "$CONTENTS/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon.icns</string>
-    <key>CFBundleExecutable</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.arnaudgct.${APP_NAME}</string>
-    <key>CFBundleName</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-</dict>
-</plist>
-EOF
-
-echo "✍️ Signature ad-hoc de l'application..."
-xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign - "$APP_BUNDLE"
-
-echo "💿 Création de l'image disque (DMG)..."
-rm -rf "$DMG_STAGING"
-mkdir -p "$DMG_STAGING"
-
-cp -R "$APP_BUNDLE" "$DMG_STAGING/"
-ln -s /Applications "$DMG_STAGING/Applications"
-
-rm -f "$DMG_NAME"
-hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_NAME"
-
-echo "🧹 Nettoyage..."
-rm -rf "$DMG_STAGING"
-rm -rf "$APP_BUNDLE"
-
-echo "✅ Succès ! Le fichier $DMG_NAME a été généré."
+release_dir="${BACKUPVIDEO_OUTPUT:-$root/Releases}"
+mkdir -p "$release_dir"
+name="BackupVideo-$version-$suffix"
+[[ ! -e "$release_dir/$name" ]] || { echo "Version déjà présente." >&2; exit 1; }
+work=$(mktemp -d "$release_dir/.fabrication.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+bash Scripts/build_app.sh "$work" "$mode"
+app="$work/BackupVideo.app"
+if [[ "$mode" != local ]]; then
+    mkdir "$work/image"
+    mv "$app" "$work/image/"
+    ln -s /Applications "$work/image/Applications"
+    hdiutil create -volname "BackupVideo $version" -srcfolder "$work/image" -format UDZO "$work/$name"
+    if [[ "$mode" == public ]]; then
+        codesign --timestamp --sign "$DEVELOPER_ID_APPLICATION" "$work/$name"
+        xcrun notarytool submit "$work/$name" --keychain-profile "$NOTARY_PROFILE" --wait
+        xcrun stapler staple "$work/$name"
+        xcrun stapler validate "$work/$name"
+    fi
+    hdiutil verify "$work/$name"
+    mkdir "$work/mounted"
+    hdiutil attach -readonly -nobrowse -mountpoint "$work/mounted" "$work/$name"
+    trap 'hdiutil detach "$work/mounted" >/dev/null && rm -rf "$work"' EXIT
+    codesign --verify --strict --all-architectures "$work/mounted/BackupVideo.app"
+    for arch in arm64 x86_64; do
+        xcrun lipo -verify_arch "$arch" "$work/mounted/BackupVideo.app/Contents/MacOS/BackupVideo"
+    done
+    if [[ "$mode" == public ]]; then
+        spctl --assess --type execute "$work/mounted/BackupVideo.app"
+    fi
+    hdiutil detach "$work/mounted"
+    trap 'rm -rf "$work"' EXIT
+else
+    ditto -c -k --keepParent "$app" "$work/$name"
+    mkdir "$work/extracted"
+    ditto -x -k "$work/$name" "$work/extracted"
+    codesign --verify --all-architectures --strict "$work/extracted/BackupVideo.app"
+    for arch in arm64 x86_64; do
+        xcrun lipo -verify_arch "$arch" "$work/extracted/BackupVideo.app/Contents/MacOS/BackupVideo"
+    done
+fi
+ln "$work/$name" "$release_dir/$name"
+(cd "$release_dir" && shasum -a 256 "$name")

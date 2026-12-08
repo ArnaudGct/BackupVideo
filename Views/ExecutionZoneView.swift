@@ -2,169 +2,66 @@ import SwiftUI
 
 struct ExecutionZoneView: View {
     @Bindable var viewModel: BackupViewModel
-    
+    @ViewState private var stopRequested = false
+    private var p: BackupProgress { viewModel.progress }
+    private func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
+
     var body: some View {
-        VStack(spacing: 16) {
-            if viewModel.progress.isRunning {
-                VStack(alignment: .leading, spacing: 8) {
-                    // Global progress
+        VStack(alignment: .leading, spacing: 16) {
+            if p.isRunning {
+                HStack {
+                    Label(p.isPaused ? (p.pauseAcknowledged ? "En pause" : "Pause demandée") : p.operationStatus,
+                          systemImage: p.isPaused ? "pause.circle" : "arrow.triangle.2.circlepath")
+                        .foregroundStyle(Studio.link).font(Studio.font(14, .semibold))
+                    Spacer()
+                    if viewModel.gentleDiskMode { Label("80 Mio/s cumulés", systemImage: "leaf").foregroundStyle(.secondary) }
+                }
+                Text(p.currentItemName).font(Studio.font(24, .semibold)).lineLimit(1).truncationMode(.middle).help(p.currentItemName)
+                if let url = p.currentDestination {
                     HStack {
-                        Text("Projets traités : \(viewModel.progress.completedProjects) / \(viewModel.progress.totalProjects)")
-                            .font(.subheadline)
-                            .fontWeight(.bold)
-                        Spacer()
-                    }
-                    
-                    ProgressView(value: Double(viewModel.progress.completedProjects), total: Double(max(1, viewModel.progress.totalProjects)))
-                        .progressViewStyle(.linear)
-                    
-                    Divider().padding(.vertical, 4)
-                    
-                    // Current file progress
-                    HStack {
-                        Text("Copie en cours : \(viewModel.progress.currentItemName)")
-                            .font(.subheadline)
-                        Spacer()
-                        if viewModel.progress.speedMBps > 0 {
-                            Text(String(format: "%.1f Mo/s", viewModel.progress.speedMBps))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                    
-                    ProgressView(value: viewModel.progress.currentFileProgress, total: 1.0)
-                        .progressViewStyle(.linear)
-                    
-                    HStack {
-                        Text("\(formatBytes(viewModel.progress.copiedBytes)) / \(formatBytes(viewModel.progress.totalBytes))")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                        
-                        Spacer()
-                        
-                        if let eta = viewModel.progress.estimatedTimeRemaining, viewModel.progress.speedMBps > 0 {
-                            Text("Reste environ : \(formatETA(eta))")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                        } else if viewModel.progress.totalBytes > 0 {
-                            Text("Calcul...")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+                        Image(systemName: "externaldrive").foregroundStyle(Studio.link)
+                        DiskPath(url: url)
                     }
                 }
-                .padding()
-                .background(Color(nsColor: .controlBackgroundColor))
-                .cornerRadius(8)
-            }
-            
-            if viewModel.progress.isRunning {
-                HStack(spacing: 16) {
-                    if viewModel.progress.isPaused {
-                        Button(action: { viewModel.resumeBackup() }) {
-                            Text("Reprendre")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(CapsuleActionButtonStyle(color: .green))
-                        .controlSize(.large)
-                    } else {
-                        Button(action: { viewModel.pauseBackup() }) {
-                            Text(viewModel.progress.speedMBps == 0 && viewModel.progress.currentFileProgress > 0 ? "Mise en pause..." : "Pause")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(CapsuleActionButtonStyle(color: .yellow, foregroundColor: .black))
-                        .controlSize(.large)
+                if p.operationStatus == "Copie" || p.publishedFiles != nil {
+                    ProgressView(value: p.currentFileProgress, total: 1).accessibilityLabel("Avancement du transfert")
+                } else { ProgressView().progressViewStyle(.linear).accessibilityLabel("Opération en cours") }
+                HStack {
+                    if p.totalBytes > 0 { Text("\(bytes(p.copiedBytes)) / \(bytes(p.totalBytes))") }
+                    Spacer()
+                    if p.speedMBps > 0 { Text(String(format: "%.1f Mio/s", p.speedMBps)) }
+                    if let eta = p.estimatedTimeRemaining, eta.isFinite, eta > 0 {
+                        Text("≈ \(Int(eta.rounded(.up))) s")
                     }
-                    
-                    Button(action: { viewModel.stopBackup() }) {
-                        Text("Stop")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(CapsuleActionButtonStyle(color: .red))
-                    .controlSize(.large)
+                }.monospacedDigit().foregroundStyle(.secondary)
+                if !p.currentFileName.isEmpty { Text(p.currentFileName).lineLimit(1).truncationMode(.middle).help(p.currentFileName) }
+                if let written = p.writtenFiles {
+                    Text("\(written) fichiers écrits · \(p.verifiedFiles ?? 0) vérifiés · \(p.publishedFiles ?? 0) publiés")
+                }
+                if p.totalProjects > 0 { Text("\(p.completedProjects) sur \(p.totalProjects) montages traités").foregroundStyle(.secondary) }
+                Divider()
+                HStack {
+                    Button(p.isPaused ? "Reprendre" : "Mettre en pause") {
+                        if p.isPaused { viewModel.resumeBackup() } else { viewModel.pauseBackup() }
+                    }.buttonStyle(StudioButton(primary: true))
+                    Button("Arrêter…") { stopRequested = true }.buttonStyle(StudioButton(primary: false))
                 }
             } else {
-                Button(action: {
-                    if viewModel.requiresConfirmation {
-                        viewModel.showConfirmationDialog = true
-                    } else {
-                        viewModel.startBackup()
-                    }
-                }) {
-                    Text("Lancer la Sauvegarde")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(CapsuleActionButtonStyle(color: .accentColor))
-                .controlSize(.large)
-                .disabled(viewModel.projects.filter { $0.isSelected }.isEmpty)
+                EmptyWorkspace(icon: "arrow.left.arrow.right", title: "Aucun transfert en cours",
+                               text: "Lancez une sauvegarde depuis Préparation ou contrôlez une copie depuis Archives.")
             }
-        }
-        .alert("Confirmer la Sauvegarde", isPresented: $viewModel.showConfirmationDialog) {
-                Button("Annuler", role: .cancel) { }
-                Button("Oui, lancer", role: .destructive) {
-                    viewModel.startBackup()
+            if !p.logs.isEmpty {
+                DisclosureGroup("Journal de diagnostic") {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(p.logs.suffix(100).reversed()) { entry in
+                            Text(entry.formattedTime + "  " + entry.message).font(.caption).textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } message: {
-                Text("Attention, vous avez sélectionné des options de nettoyage. Les éléments suivants seront exclus de l’archive ou supprimés :\n\n" + viewModel.confirmationMessage + "\n\nVoulez-vous continuer ?")
             }
-            .alert(viewModel.collisionType == .perfectlyIdentical ? "Sauvegarde à jour ✅" : "Dossier déjà existant", isPresented: $viewModel.showCollisionDialog) {
-                if viewModel.collisionType == .perfectlyIdentical {
-                    Button("C'est tout bon ! Passer", role: .cancel) {
-                        viewModel.resolveCollision(.skip)
-                    }
-                    Button("Forcer la complétion") {
-                        viewModel.resolveCollision(.merge)
-                    }
-                    Button("Forcer le remplacement", role: .destructive) {
-                        viewModel.resolveCollision(.replace)
-                    }
-                } else {
-                    Button("Remplacer (Écrase l'ancien)", role: .destructive) {
-                        viewModel.resolveCollision(.replace)
-                    }
-                    Button("Compléter (Ajoute les manquants)") {
-                        viewModel.resolveCollision(.merge)
-                    }
-                    Button("Ignorer", role: .cancel) {
-                        viewModel.resolveCollision(.skip)
-                    }
-                }
-            } message: {
-                Text(viewModel.collisionMessage)
-            }
-    }
-    
-    private func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
-    }
-    
-    private func formatETA(_ seconds: Double) -> String {
-        guard !seconds.isNaN && !seconds.isInfinite else { return "--:--" }
-        let totalSeconds = Int(seconds)
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let secs = totalSeconds % 60
-        
-        if hours > 0 {
-            return String(format: "%d h %02d min", hours, minutes)
-        } else if minutes > 0 {
-            return String(format: "%d min %02d s", minutes, secs)
-        } else {
-            return String(format: "%d s", secs)
-        }
+        }.alert("Arrêter l’opération en cours ?", isPresented: $stopRequested) {
+            Button("Continuer", role: .cancel) {}
+            Button("Arrêter", role: .destructive) { viewModel.stopBackup() }
+        } message: { Text("Les copies déjà publiées restent disponibles. Le transfert en cours sera interrompu. Relancez le même plan pour reprendre avec les mêmes emplacements.") }
     }
 }

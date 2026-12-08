@@ -33,8 +33,10 @@ struct CustomBackupCategory: Identifiable, Codable, Equatable, Hashable {
     var name: String = "Nouveau dossier"
     var pathComponents: [String] = ["Nouveau dossier"]
     var destinationURLs: [URL] = []
-    var isEnabled: Bool = true
-    var isBackup: Bool = false
+    // `isEnabled` signifie désormais simplement « sauvegarder ce dossier séparément ».
+    // `isBackup` reste encodé pour migrer sans perte les anciennes configurations.
+    var isEnabled: Bool = false
+    var isBackup: Bool = true
     var excludeFromArchive: Bool = false
 
     var relativePath: String { pathComponents.joined(separator: "/") }
@@ -49,8 +51,8 @@ struct CustomBackupCategory: Identifiable, Codable, Equatable, Hashable {
         name: String = "Nouveau dossier",
         pathComponents: [String] = ["Nouveau dossier"],
         destinationURLs: [URL] = [],
-        isEnabled: Bool = true,
-        isBackup: Bool = false,
+        isEnabled: Bool = false,
+        isBackup: Bool = true,
         excludeFromArchive: Bool = false
     ) {
         self.id = id
@@ -68,9 +70,12 @@ struct CustomBackupCategory: Identifiable, Codable, Equatable, Hashable {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Nouveau dossier"
         pathComponents = try container.decodeIfPresent([String].self, forKey: .pathComponents) ?? [name]
         destinationURLs = try container.decodeIfPresent([URL].self, forKey: .destinationURLs) ?? []
-        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        // Les catégories créées par les versions précédentes étaient toutes des sauvegardes.
-        isBackup = try container.decodeIfPresent(Bool.self, forKey: .isBackup) ?? true
+        let legacyEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let legacyWasBackup = try container.decodeIfPresent(Bool.self, forKey: .isBackup) ?? true
+        // Migration : un ancien dossier « normal » reste non sauvegardé, tandis qu'un
+        // ancien dossier de sauvegarde conserve exactement son état activé/désactivé.
+        isEnabled = legacyWasBackup && legacyEnabled
+        isBackup = true
         excludeFromArchive = try container.decodeIfPresent(Bool.self, forKey: .excludeFromArchive) ?? false
     }
 }
