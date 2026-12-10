@@ -31,6 +31,11 @@ struct ReliabilityHarness {
             print("RECETTE=" + root.path)
             return
         }
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--test-render-merge" {
+            try await ArchiveRegressionTests.renderMerge(on: URL(fileURLWithPath: CommandLine.arguments[2]),
+                sourceParent: URL(fileURLWithPath: CommandLine.arguments[3]))
+            return
+        }
         if CommandLine.arguments.contains("--engine-only") { try await EngineRegressionTests.run(); return }
         if CommandLine.arguments.contains("--portable-filesystem") {
             try await EngineRegressionTests.portableFilesystem()

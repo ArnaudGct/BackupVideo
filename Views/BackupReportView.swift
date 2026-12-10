@@ -16,7 +16,11 @@ struct BackupReportView: View {
                         .foregroundStyle(result.success && result.warnings.isEmpty ? Studio.link : Color.orange)
                     Text(result.project.projectName).font(Studio.font(21, .semibold))
                 }
-                if let message = result.errorDescription { Text(message).foregroundStyle(.orange).textSelection(.enabled) }
+                if let message = result.errorDescription, !message.isEmpty {
+                    DisclosureGroup("Sauvegarde incomplète · voir le détail") {
+                        Text(message).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }.foregroundStyle(.orange)
+                }
                 ForEach(result.published, id: \.destination) { job in
                     VStack(alignment: .leading, spacing: 8) {
                         SectionTitle(job.section == .archive
@@ -40,8 +44,12 @@ struct BackupReportView: View {
                     }.disabled(viewModel.progress.isRunning).padding(14).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Studio.panel, in: RoundedRectangle(cornerRadius: 6))
                 }
-                ForEach(Array(result.warnings.enumerated()), id: \.offset) { _, warning in
-                    Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                if !result.warnings.isEmpty {
+                    DisclosureGroup("Afficher les avertissements") {
+                        ForEach(Array(result.warnings.enumerated()), id: \.offset) { _, warning in
+                            Text(warning).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.foregroundStyle(.orange)
                 }
                 if result.fullArchive && result.success {
                     Toggle("J’ai rouvert ce montage et testé un export, sources hors ligne.", isOn: Binding(get: {
@@ -62,11 +70,11 @@ struct BackupReportView: View {
                 Button("Examiner la mise à la corbeille…") { cleanup = true }
                     .buttonStyle(StudioButton(primary: false)).disabled(!candidates.allSatisfy { restoreTests.contains($0.id) })
             }
-        }.alert("Vérifier puis déplacer les originaux ?", isPresented: $cleanup) {
+        }.alert("Mettre les originaux à la corbeille ?", isPresented: $cleanup) {
             Button("Conserver les originaux", role: .cancel) {}
-            Button("Vérifier et déplacer à la corbeille", role: .destructive) {
+            Button("Mettre à la corbeille", role: .destructive) {
                 viewModel.confirmDeletionAndFinish(restorationConfirmed: candidates.allSatisfy { restoreTests.contains($0.id) })
             }
-        } message: { Text(candidates.map { $0.project.url.path }.joined(separator: "\n") + "\nChaque source et sa destination seront comparées à nouveau avant le déplacement.") }
+        } message: { Text("BackupVideo vérifiera de nouveau chaque copie avant de déplacer les originaux sélectionnés (" + String(candidates.count) + ").") }
     }
 }

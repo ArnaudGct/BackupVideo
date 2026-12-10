@@ -6,28 +6,26 @@ struct DisclaimerModalView: View {
     var body: some View {
         VStack(spacing: 24) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 64))
+                .font(.system(size: 32))
                 .foregroundColor(.yellow)
             
             VStack(spacing: 8) {
-                Text("Conditions d'utilisation")
+                Text("Avant votre première sauvegarde")
                     .font(.title)
                     .fontWeight(.bold)
                 
-                Text("Décharge de responsabilité")
+                Text("Conditions d’utilisation")
                     .font(.headline)
                     .foregroundColor(.secondary)
             }
             
             ScrollView {
                 Text("""
-Ce logiciel est fourni "tel quel", sans garantie d'aucune sorte.
+BackupVideo est fourni sans garantie.
 
-En utilisant BackupVideo, vous comprenez et acceptez que le créateur du logiciel ne peut en aucun cas être tenu responsable de toute perte de données, dommages matériels, ou autres problèmes pouvant survenir lors de l'utilisation de cet outil de sauvegarde.
+Vous restez responsable de vos fichiers. L’auteur décline toute responsabilité en cas de perte de données ou de dommage lié à l’utilisation du logiciel.
 
-Vous êtes seul responsable de vérifier l'intégrité de vos fichiers et de vos sauvegardes après l'exécution du logiciel. Les options de nettoyage ou de suppression sont à utiliser avec précaution.
-
-Veuillez toujours vérifier vos sauvegardes avant d'effacer vos projets originaux.
+Avant de supprimer un original, vérifiez que son montage se restaure depuis la sauvegarde.
 """)
                 .font(.body)
                 .multilineTextAlignment(.leading)
@@ -42,7 +40,7 @@ Veuillez toujours vérifier vos sauvegardes avant d'effacer vos projets originau
                 LoggerService.shared.log("[SUCCESS] L'utilisateur a explicitement accepté la décharge de responsabilité.")
                 hasAcceptedDisclaimer = true
             }) {
-                Text("J'ai lu et j'accepte")
+                Text("Accepter les conditions")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
 

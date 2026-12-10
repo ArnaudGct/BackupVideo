@@ -25,6 +25,7 @@ enum BackupPaths {
 enum BackupEngineError: LocalizedError {
     case invalidPath(String)
     case sourceChanged(URL)
+    case metadataMismatch(URL)
     case verificationFailed(URL)
     case unavailable(URL)
     case unsupported(URL)
@@ -38,6 +39,7 @@ enum BackupEngineError: LocalizedError {
         switch self {
         case .invalidPath(let path): return "Chemin relatif non autorisé : \(path)"
         case .sourceChanged(let url): return "La source a été modifiée pendant la sauvegarde : \(url.path). Fermez les applications qui la modifient et relancez."
+        case .metadataMismatch(let url): return "Les métadonnées diffèrent du reçu sur " + url.path
         case .verificationFailed(let url): return "La vérification du contenu a échoué : \(url.path)"
         case .unavailable(let url): return "Le disque ou le dossier est devenu inaccessible : \(url.path)"
         case .unsupported(let url): return "Type de fichier incompatible ou lien dans la destination : \(url.path)"
@@ -98,6 +100,24 @@ struct BackupFileIdentity: Sendable, Hashable {
         return Self(value)
     }
 
+    func sameRegularFile(as other: Self) -> Bool {
+        isRegular && other.isRegular && device == other.device && inode == other.inode && size == other.size && mode == other.mode
+    }
+
+    /// On SMB a directory listing can still contain the timestamp from before
+    /// close. Opening the existing file gets the server's current attributes.
+    func refreshedRegularFile(at url: URL) throws -> Self {
+        guard isRegular else { return self }
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let latest = Self(st)
+        guard latest.isRegular, latest.device == device, latest.inode == inode else { throw BackupEngineError.sourceChanged(url) }
+        return latest
+    }
+
     var isDirectory: Bool { mode & UInt16(S_IFMT) == UInt16(S_IFDIR) }
     var isRegular: Bool { mode & UInt16(S_IFMT) == UInt16(S_IFREG) }
     var isLink: Bool { mode & UInt16(S_IFMT) == UInt16(S_IFLNK) }
@@ -125,11 +145,12 @@ struct BackupInventory: Sendable {
         }
     }
 
-    static func read(at suppliedURL: URL, excluding exclusions: [String], gentle: Bool = false, onEntry: (Int, String) -> Void = { _, _ in }) throws -> Self {
+    static func read(at suppliedURL: URL, excluding exclusions: [String], gentle: Bool = false, refreshRegularFiles: Bool = false, onEntry: (Int, String) -> Void = { _, _ in }) throws -> Self {
         try exclusions.forEach(validateRelativePath)
         // Resolve the selected root only; links INSIDE it are inventoried, not traversed.
         let root = BackupPaths.canonicalURL(suppliedURL)
-        let rootIdentity = try BackupFileIdentity.read(root)
+        var rootIdentity = try BackupFileIdentity.read(root)
+        if refreshRegularFiles { rootIdentity = try rootIdentity.refreshedRegularFile(at: root) }
         guard rootIdentity.isDirectory || rootIdentity.isRegular else { throw BackupEngineError.unsupported(root) }
         if rootIdentity.isRegular {
             return Self(root: root, identity: rootIdentity,
@@ -157,7 +178,7 @@ struct BackupInventory: Sendable {
                 lastNotification = Date()
             }
             try validateRelativePath(path)
-            let identity = try BackupFileIdentity.read(url)
+            var identity = try BackupFileIdentity.read(url)
             if exclusions.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
                 if identity.isDirectory { enumerator.skipDescendants() }
                 continue
@@ -165,6 +186,7 @@ struct BackupInventory: Sendable {
             guard identity.isDirectory || identity.isRegular || identity.isLink else {
                 throw BackupEngineError.unsupported(url)
             }
+            if refreshRegularFiles { identity = try identity.refreshedRegularFile(at: url) }
             let target = identity.isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: url.path) : nil
             if identity.isLink { enumerator.skipDescendants() }
             let entry = BackupEntry(url: url, path: path, identity: identity, linkTarget: target)
@@ -178,8 +200,8 @@ struct BackupInventory: Sendable {
         return Self(root: root, identity: rootIdentity, entries: entries, bytes: bytes)
     }
 
-    func validateUnchanged(excluding exclusions: [String], gentle: Bool = false, onEntry: (Int, String) -> Void = { _, _ in }) throws {
-        let current = try Self.read(at: root, excluding: exclusions, gentle: gentle, onEntry: onEntry)
+    func validateUnchanged(excluding exclusions: [String], gentle: Bool = false, refreshRegularFiles: Bool = false, onEntry: (Int, String) -> Void = { _, _ in }) throws {
+        let current = try Self.read(at: root, excluding: exclusions, gentle: gentle, refreshRegularFiles: refreshRegularFiles, onEntry: onEntry)
         guard identity == current.identity, entries == current.entries else { throw BackupEngineError.sourceChanged(root) }
     }
 }

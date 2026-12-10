@@ -38,6 +38,7 @@ struct DashboardView: View {
     @ViewState private var focus: URL?
     @ViewState private var editedSection: CopySection?
     @ViewState private var showBatch = false
+    @ViewState private var showPlanDetails = false
     @ViewState private var restoreTests = Set<UUID>()
     @Environment(\.colorScheme) var scheme
     private var selected: [VideoProject] { viewModel.projects.filter(\.isSelected) }
@@ -159,29 +160,29 @@ struct DashboardView: View {
         activeWorkspace
         .sheet(isPresented: $showBatch) {
             VStack(alignment: .leading, spacing: 16) {
-                SectionTitle("Plan des montages cochés")
-                ScrollView { Text(viewModel.confirmationMessage).textSelection(.enabled) }
+                SectionTitle("Sauvegarder les montages sélectionnés ?")
+                Text("Dossier déjà présent : " + viewModel.collisionPolicy.title).foregroundStyle(.secondary)
+                Text(selected.count == 1 ? "1 montage sélectionné" : "\(selected.count) montages sélectionnés")
+                DisclosureGroup("Voir les dossiers et les destinations", isExpanded: $showPlanDetails) {
+                    ScrollView { Text(viewModel.confirmationMessage).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(height: 180)
+                }
                 HStack {
                     Spacer()
-                    Button("Revenir") { showBatch = false }.buttonStyle(StudioButton(primary: false)).keyboardShortcut(.cancelAction)
+                    Button("Annuler") { showBatch = false }.buttonStyle(StudioButton(primary: false)).keyboardShortcut(.cancelAction)
                     Button("Lancer la sauvegarde") { showBatch = false; viewModel.startBackup() }
                         .buttonStyle(StudioButton(primary: true))
                 }
-            }.padding(24).frame(width: 540, height: 350)
+            }.padding(24).frame(width: 500).onDisappear { showPlanDetails = false }
         }
         .sheet(isPresented: Binding(get: { !accepted }, set: { _ in })) { DisclaimerModalView().interactiveDismissDisabled() }
         .alert("Contrôle de l’archive", isPresented: $viewModel.showArchiveAudit) {
             Button("Fermer", role: .cancel) {}
         } message: { Text(viewModel.archiveAuditMessage) }
-        .alert("Préparation à corriger", isPresented: $viewModel.showErrorAlert) {
+        .alert("Impossible de lancer la sauvegarde", isPresented: $viewModel.showErrorAlert) {
             Button("Revoir le plan") { page = .prepare }
-            Button("Réglages") { page = .settings }
+            Button("Ouvrir les réglages") { page = .settings }
         } message: { Text(viewModel.errorMessage) }
-        .alert("Cette destination existe déjà", isPresented: $viewModel.showCollisionDialog) {
-            Button("Compléter") { viewModel.resolveCollision(.merge) }
-            Button("Remplacer", role: .destructive) { viewModel.resolveCollision(.replace) }
-            Button("Ignorer", role: .cancel) { viewModel.resolveCollision(.skip) }
-        } message: { Text(viewModel.collisionMessage) }
         .modifier(UpdatePrompt(updates: updateManager))
         .task(id: accepted) {
             guard accepted else { return }

@@ -56,6 +56,8 @@ enum EngineRegressionTests {
 
     static func run() async throws {
         try await batchedSmallFilesReadSourceOnlyOnce()
+        try await fileCopyCanDeferContentAudit()
+        try backgroundTransferUsesWorkerLock()
         try await mergeKeepsExtrasAndExclusions()
         try await corruptionNeverCommits()
         try await restoredModificationDateDoesNotHideSourceChange()
@@ -69,7 +71,7 @@ enum EngineRegressionTests {
         try await finalDestinationChangeIsDetected()
         try await applicationWideExclusion()
         try planAndReportSafety()
-        print("✅ 14 nouveaux groupes de régression validés")
+        print("✅ 16 nouveaux groupes de régression validés")
     }
 
     private static func batchedSmallFilesReadSourceOnlyOnce() async throws {
@@ -97,6 +99,72 @@ enum EngineRegressionTests {
         print(String(format: "✅ 2 051 fichiers, source lue une fois : %.2f s, %d lots, %d notifications", metrics.elapsedSeconds, metrics.verificationBatches, observation.statusCount))
     }
 
+    private static func fileCopyCanDeferContentAudit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try fixture.file("source/clip.bin", count: 100_000, byte: 0x7f)
+        let archive = fixture.url("archive")
+        let observation = Observation()
+        let service = FileManagerService()
+        _ = try await service.copyItemAndVerify(from: fixture.url("source"), to: archive,
+            metricsCallback: { observation.record($0) }, expected: .absent, reserveInPlace: true,
+            rereadContent: false, progressCallback: { _, _ in })
+        let receipt = try ArchiveTransaction(archive, readOnly: true).loadReceipt()
+        try expect(observation.metrics?.destinationReadBytes == 0 && receipt.contentReread == false,
+                   "Relecture automatique ou manifeste ambigu")
+        _ = try await service.verifyArchive(at: archive, receiptURL: nil, rate: nil, checkPause: {}, status: { _ in })
+        try Data(repeating: 0x42, count: 100_000).write(to: archive.appendingPathComponent("clip.bin"))
+        try await expectFailure {
+            _ = try await service.verifyArchive(at: archive, receiptURL: nil, rate: nil, checkPause: {}, status: { _ in })
+        }
+        let unexpected = fixture.url("archive-modifiée")
+        let mutation = Once()
+        try await expectFailure {
+            _ = try await service.copyItemAndVerify(from: fixture.url("source"), to: unexpected,
+                statusCallback: { phase in
+                    if phase.phase == .finalizing {
+                        mutation.perform { try Data().write(to: unexpected.appendingPathComponent("intrus.bin")) }
+                    }
+                }, expected: .absent, reserveInPlace: true, rereadContent: false, progressCallback: { _, _ in })
+        }
+        print("✅ Copie sans relecture automatique, audit complet possible et corruption de même taille détectée")
+    }
+
+    private static func backgroundTransferUsesWorkerLock() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let status = fixture.url("transfert.json")
+        let run = UUID()
+        var saved = FinalBackupSnapshot(date: Date(), state: "active", step: "Archive du projet", completedBytes: 30,
+            totalBytes: 100, project: "Recette macOS", version: "V4", phase: "Copie", fileName: "Mire.mp4",
+            writtenFiles: 2, runID: run)
+        try JSONEncoder().encode(saved).write(to: status)
+        let fd = open(status.path + ".lock", O_CREAT | O_WRONLY, 0o600)
+        try expect(fd >= 0, "Verrou de recette indisponible")
+        defer { close(fd) }
+        try expect(flock(fd, LOCK_EX) == 0, "Impossible de représenter un agent actif")
+        let active = FinalBackupSnapshot.latest(at: status)
+        try expect(active?.state == "active" && active?.fileName == "Mire.mp4", "Suivi actif ou fichier masqué")
+        try FinalBackupCommand.pause.request(for: run, at: status)
+        try expect(FinalBackupCommand.read(for: run, at: status) == .pause, "Pause non transmise")
+        let rejectedOldRun: Bool
+        do {
+            try FinalBackupCommand.stop.request(for: UUID(), at: status)
+            rejectedOldRun = false
+        } catch is BackupIssue {
+            rejectedOldRun = true
+        }
+        try expect(rejectedOldRun, "Une commande obsolète peut arrêter le transfert suivant")
+        saved.state = "pause"
+        try JSONEncoder().encode(saved).write(to: status, options: .atomic)
+        try expect(FinalBackupSnapshot.latest(at: status)?.state == "pause", "Pause masquée")
+        try FinalBackupCommand.resume.request(for: run, at: status)
+        try expect(FinalBackupCommand.read(for: run, at: status) == .resume, "Reprise non transmise")
+        try expect(flock(fd, LOCK_UN) == 0, "Verrou de recette encore actif")
+        try expect(FinalBackupSnapshot.latest(at: status)?.state == "interrompu", "Ancien état actif après la sortie de l’agent")
+        print("✅ Suivi de l’agent indépendant de la fenêtre, interruption détectée")
+    }
+
     private static func mergeKeepsExtrasAndExclusions() async throws {
         let f = try Fixture(); defer { f.cleanup() }
         try f.directory("source/Son/Musique"); try f.directory("destination/Son/Musique")
@@ -121,24 +189,35 @@ enum EngineRegressionTests {
         try f.directory("source"); try f.directory("destination")
         try f.file("source/a.mov", count: 24 * 1_048_576, byte: 1)
         try f.file("destination/a.mov", count: 1024, byte: 2)
-        let mutation = Once()
-        try await expectFailure {
-            _ = try await FileManagerService().mergeItemAndVerify(from: f.url("source"), to: f.url("destination"),
-                statusCallback: { status in
-                    if status.phase == .verifying {
-                        mutation.perform {
+        for persistent in [true, false] {
+            let mutation = Once()
+            let run = {
+                try await FileManagerService().mergeItemAndVerify(from: f.url("source"), to: f.url("destination"),
+                    statusCallback: { status in
+                        guard status.phase == .verifying else { return }
+                        let corrupt = {
                             let siblings = try FileManager.default.contentsOfDirectory(at: f.root, includingPropertiesForKeys: nil)
-                            guard let generation = siblings.first(where: { $0.lastPathComponent.hasPrefix(".backupvideo-staging-") }) else { throw Failure("Génération en préparation absente") }
-                            let temp = generation.appendingPathComponent("a.mov")
-                            let h = try FileHandle(forWritingTo: temp); defer { try? h.close() }
-                            try h.seek(toOffset: 12 * 1_048_576); try h.write(contentsOf: Data([0xFF])); try h.synchronize()
+                            guard let stage = siblings.first(where: { $0.lastPathComponent.hasPrefix(".backupvideo-staging-") }) else { throw Failure("Génération absente") }
+                            let handle = try FileHandle(forWritingTo: stage.appendingPathComponent("a.mov"))
+                            defer { try? handle.close() }
+                            try handle.seek(toOffset: 12 * 1_048_576)
+                            try handle.write(contentsOf: Data([0xFF]))
+                            try handle.synchronize()
                         }
-                    }
-                }, progressCallback: { _, _ in })
+                        if persistent { do { try corrupt() } catch { fatalError("Injection impossible : \(error)") } }
+                        else { mutation.perform(corrupt) }
+                    }, progressCallback: { _, _ in })
+            }
+            if persistent {
+                try await expectFailure { _ = try await run() }
+                try expect(try Data(contentsOf: f.url("destination/a.mov")) == Data(repeating: 2, count: 1024), "Copie corrompue publiée")
+            } else {
+                _ = try await run()
+                try expect(try Data(contentsOf: f.url("destination/a.mov")) == Data(contentsOf: f.url("source/a.mov")), "Nouvelle tentative incorrecte")
+            }
+            try expect(try !f.hasTemporaries(), "Génération temporaire conservée")
         }
-        try expect(try Data(contentsOf: f.url("destination/a.mov")) == Data(repeating: 2, count: 1024), "copie corrompue publiée")
-        try expect(try !f.hasTemporaries(), "temporaire conservé après échec")
-        print("✅ Corruption injectée dans la destination détectée, version précédente intacte")
+        print("✅ Corruption ponctuelle réparée automatiquement, corruption persistante refusée")
     }
 
     private static func restoredModificationDateDoesNotHideSourceChange() async throws {

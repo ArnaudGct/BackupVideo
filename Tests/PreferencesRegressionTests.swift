@@ -3,7 +3,7 @@ import Foundation
 @main
 struct PreferencesRegressionTests {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         let domain = "BackupVideoPreferencesQA"
         // Never share the installed application's preferences domain.
         guard Bundle.main.bundleIdentifier == nil,
@@ -34,6 +34,36 @@ struct PreferencesRegressionTests {
               model.deleteRushsInArchive, model.deleteRendersInArchive else {
             fatalError("La restauration a perdu les chemins d'un disque absent")
         }
+        precondition(model.collisionPolicy == .merge && model.dockScope == .session)
+        let url = FileManager.default.temporaryDirectory
+        let existing = try DestinationExpectation.capture(url)
+        for policy in [CollisionPolicy.merge, .replace, .skip] {
+            model.collisionPolicy = policy
+            let action = try await model.handleCollision(sourceURL: url, destURL: url, itemName: "Rendus", expected: existing)
+            precondition(action.rawValue == policy.rawValue)
+        }
+        model.dockScope = .project
+        let restored = BackupViewModel()
+        precondition(restored.collisionPolicy == .skip && restored.dockScope == .project)
+        let newTarget = try await restored.handleCollision(sourceURL: url, destURL: url, itemName: "Rendus", expected: .absent)
+        precondition(newTarget == .replace)
+        precondition(BackupTime.duration(85) == "1 min 25 s" && BackupTime.duration(3692) == "1 h 1 min 32 s")
+        var work = BackupWork()
+        let start = Date()
+        work.started = start
+        work.sessionBytes = 200
+        work.projectBytes = 100
+        work.jobBytes = 80
+        work.jobFraction = 0.5
+        precondition(work.projectFraction == 0.4 && work.sessionFraction == 0.2)
+        precondition(work.remaining(project: true, now: start.addingTimeInterval(10)) == 15)
+        work.setWaiting(true, now: start.addingTimeInterval(10))
+        precondition(work.remaining(project: false, now: start.addingTimeInterval(50)) == nil)
+        work.setWaiting(false, now: start.addingTimeInterval(60))
+        precondition(work.remaining(project: false, now: start.addingTimeInterval(60)) == 40)
+        work.finishJob()
+        precondition(work.projectFraction == 0.8 && work.sessionFraction == 0.4)
+        print("✅ Actions automatiques, préférences persistantes, durées et progression pondérée")
         print("✅ Initialisation, exclusions et chemins hors ligne préservés")
     }
 }

@@ -27,11 +27,11 @@ struct UpdatePrompt: ViewModifier {
       case .downloadFailed:
         return Alert(
           title: Text("Impossible d’ouvrir le téléchargement"),
-          message: Text("Réessaie depuis les réglages de BackupVideo."))
+          message: Text("Réessayez depuis les réglages de BackupVideo."))
       case .unavailable:
         return Alert(
-          title: Text("Vérification indisponible"),
-          message: Text("Vérifie ta connexion et réessaie."))
+          title: Text("Impossible de vérifier les mises à jour"),
+          message: Text("Vérifiez votre connexion, puis réessayez."))
       }
     }
   }

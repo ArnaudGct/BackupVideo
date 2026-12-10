@@ -22,11 +22,19 @@ struct BackupTransferMetrics: Sendable {
 /// One transfer worker, bounded buffers and bounded batches. There is no size-only
 /// success path and no parallel readers competing on the source volume.
 final class BackupTransferEngine {
-    private struct PendingFile {
+    private struct PendingFile: Sendable {
         let entry: BackupEntry
         let destination: URL
         let digest: SHA256.Digest
         let handle: FileHandle
+    }
+
+    private struct CompletedFile: Sendable {
+        let target: URL
+        let identity: BackupFileIdentity
+        let receipt: ArchiveReceipt.Item
+        let warning: String?
+        let syncSeconds: Double
     }
 
     private let checkPause: @Sendable () async throws -> Void
@@ -48,6 +56,8 @@ final class BackupTransferEngine {
     private var verifiedTargets: [(URL, BackupFileIdentity)] = []
     private var completed: Int64 = 0
     private var total: Int64 = 0
+    private var rereadContent = true
+    private var completionWidth = 1
     private var lastSpaceCheck = Date.distantPast
     private let bufferBytes = 4 * 1_024 * 1_024
     private let batchBytes: Int64 = 128 * 1_024 * 1_024
@@ -64,7 +74,17 @@ final class BackupTransferEngine {
         self.ioBytesPerSecond = ioBytesPerSecond
     }
 
-    func transfer(from source: URL, to destination: URL, merge: Bool, exclusions: [String], expected: DestinationExpectation? = nil) async throws -> Bool {
+    private var preparationRoot: URL?
+    private var destinationAtStart: DestinationExpectation?
+
+    func retryExpectation(afterFailureAt url: URL) -> DestinationExpectation? {
+        guard let preparationRoot, url.pathComponents.starts(with: preparationRoot.pathComponents) else { return nil }
+        return destinationAtStart
+    }
+
+    func transfer(from source: URL, to destination: URL, merge: Bool, exclusions: [String],
+                  expected: DestinationExpectation? = nil, reserveInPlace: Bool = false, rereadContent: Bool = true) async throws -> Bool {
+        self.rereadContent = rereadContent
         let fm = FileManager.default
         status(.init(phase: .preparing, fileName: source.lastPathComponent, processedBytes: 0, totalBytes: 0))
         defer {
@@ -82,17 +102,31 @@ final class BackupTransferEngine {
         try initialGuard.validate()
         let parent = initialGuard.root.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        let transaction = try ArchiveTransaction(initialGuard.root)
+        guard (!reserveInPlace || inventory.identity.isDirectory), !merge || (!reserveInPlace && rereadContent) else {
+            throw BackupEngineError.unsupported(initialGuard.root)
+        }
+        let transaction = try ArchiveTransaction(initialGuard.root, reserveInPlace: reserveInPlace)
         // Recovery may have restored the old root. Pin it after acquiring the cross-process lock.
         let guardrail = try BackupDestinationGuard(source: source, destination: destination)
         let originalID = try identityIfPresent(guardrail.root)
         try expected?.validate(originalID)
-        let old = try existingInventory(at: guardrail.root, merge: merge)
+        if reserveInPlace && originalID != nil { throw BackupEngineError.nameCollision(guardrail.root.path) }
+        allowMetadataReservations = try reserveInPlace || BackupVolume.usesPortablePublication(at: parent)
+        if !rereadContent, ioBytesPerSecond == nil,
+           (try? parent.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false {
+            completionWidth = 4
+        }
+        let remoteMerge = merge && (try? parent.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false
+        let old = try existingInventory(at: guardrail.root, merge: merge, refreshRegularFiles: remoteMerge)
         if let old, old.identity.isDirectory != inventory.identity.isDirectory { throw BackupEngineError.unsupported(destination) }
         metrics.inventorySeconds = ProcessInfo.processInfo.systemUptime - inventoryStarted
         let staging = transaction.staging
         total = inventory.bytes
         progress(0, total)
+        if merge {
+            preparationRoot = staging
+            destinationAtStart = originalID.map(DestinationExpectation.present) ?? .absent
+        }
         try transaction.begin()
         defer {
             for file in pending { try? file.handle.close() }
@@ -100,7 +134,7 @@ final class BackupTransferEngine {
         }
         if !merge { try checkSpace(at: parent, bytes: total, force: true) }
         if inventory.identity.isDirectory {
-            try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+            try transaction.reserveDirectory()
             try transaction.recordStage()
         }
         var receipts: [ArchiveReceipt.Item] = []
@@ -167,6 +201,7 @@ final class BackupTransferEngine {
         if changed, let old {
             // Complete the new generation without modifying any item in the old one.
             let preserve = old.entries.filter { inherited.contains($0.path) || !included.contains($0.path) }
+            let receiptIndices = Dictionary(uniqueKeysWithValues: receipts.indices.map { (receipts[$0].path, $0) })
             for entry in preserve {
                 try await checkpoint()
                 let target = entry.path.isEmpty ? staging : staging.appendingPathComponent(entry.path)
@@ -176,7 +211,11 @@ final class BackupTransferEngine {
                     try copyMetadata(from: entry.url, to: target, strict: true)
                 }
                 else {
-                    try await preserveFile(entry, to: target, parent: parent)
+                    let reused = inherited.contains(entry.path)
+                    try await preserveFile(entry, to: target, parent: parent, strictMetadata: !reused, remote: remoteMerge)
+                    if reused, let index = receiptIndices[entry.path] {
+                        receipts[index].metadata = try ArchiveMetadata.read(target, rate: ioBytesPerSecond)
+                    }
                     verifiedTargets.append((target, try BackupFileIdentity.read(target)))
                 }
             }
@@ -196,12 +235,52 @@ final class BackupTransferEngine {
             }
         }
         status(.init(phase: .finalizing, fileName: source.lastPathComponent, processedBytes: total, totalBytes: total))
-        try inventory.validateUnchanged(excluding: exclusions, gentle: ioBytesPerSecond != nil)
-        try old?.validateUnchanged(excluding: [], gentle: ioBytesPerSecond != nil)
+        try inventory.validateUnchanged(excluding: exclusions, gentle: ioBytesPerSecond != nil) { count, path in
+            status(.init(phase: .finalizing, fileName: "Contrôle de la source · \(count) éléments examinés · \(path)", processedBytes: 0, totalBytes: 0))
+        }
+        if let old {
+            let current = try BackupInventory.read(at: old.root, excluding: [], gentle: ioBytesPerSecond != nil, refreshRegularFiles: remoteMerge) { count, path in
+                status(.init(phase: .finalizing, fileName: "Contrôle de la destination · \(count) éléments examinés · \(path)", processedBytes: 0, totalBytes: 0))
+            }
+            guard old.identity == current.identity, old.entries.count == current.entries.count else { throw BackupEngineError.sourceChanged(old.root) }
+            for (prior, now) in zip(old.entries, current.entries) where prior != now {
+                guard remoteMerge, changed, prior.path == now.path, !included.contains(now.path),
+                      prior.identity.sameRegularFile(as: now.identity) else { throw BackupEngineError.sourceChanged(now.url) }
+                let target = staging.appendingPathComponent(now.path)
+                guard try await identical(now, target, allowListingTimeDrift: true) != nil else { throw BackupEngineError.verificationFailed(target) }
+                if try !metadataMatches(now.url, target) { try copyMetadata(from: now.url, to: target, strict: true) }
+                if let index = verifiedTargets.firstIndex(where: { $0.0 == target }) {
+                    verifiedTargets[index].1 = try BackupFileIdentity.read(target)
+                }
+            }
+        }
         try guardrail.validate()
-        guard try identityIfPresent(guardrail.root) == originalID else { throw BackupEngineError.verificationFailed(destination) }
-        for (url, identity) in verifiedTargets {
-            guard try BackupFileIdentity.read(url) == identity else { throw BackupEngineError.verificationFailed(url) }
+        if !reserveInPlace {
+            guard try identityIfPresent(guardrail.root) == originalID else { throw BackupEngineError.verificationFailed(destination) }
+        }
+        if !rereadContent {
+            let copied = try BackupInventory.read(at: staging, excluding: [], gentle: ioBytesPerSecond != nil)
+            let expected = Dictionary(uniqueKeysWithValues: verifiedTargets)
+            let targets = inventory.identity.isDirectory ? copied.entries.map { ($0.url, $0.identity) } : [(copied.root, copied.identity)]
+            guard copied.bytes == inventory.bytes, copied.entries.count == inventory.entries.count,
+                  targets.allSatisfy({ $0.1.isDirectory || expected[$0.0] == $0.1 }) else {
+                throw BackupEngineError.verificationFailed(destination)
+            }
+            let folders = Set(receipts.filter { $0.kind == "directory" }.map(\.path))
+            let actualFolders = Set(copied.entries.filter { $0.identity.isDirectory }.map(\.path))
+            guard folders.subtracting([""]) == actualFolders else { throw BackupEngineError.verificationFailed(destination) }
+        } else {
+            var lastCheck = -Double.infinity
+            for (index, verified) in verifiedTargets.enumerated() {
+                let (url, identity) = verified
+                let time = ProcessInfo.processInfo.systemUptime
+                if time - lastCheck >= 0.25 || index == verifiedTargets.count - 1 {
+                    status(.init(phase: .finalizing, fileName: url.lastPathComponent, processedBytes: 0, totalBytes: 0,
+                                 itemNumber: index + 1, itemCount: verifiedTargets.count))
+                    lastCheck = time
+                }
+                guard try BackupFileIdentity.read(url) == identity else { throw BackupEngineError.verificationFailed(url) }
+            }
         }
         // Record the actual destination metadata when a filesystem has reduced fidelity.
         let finalRoot = changed ? staging : guardrail.root
@@ -210,12 +289,26 @@ final class BackupTransferEngine {
             let target = item.path.isEmpty ? finalRoot : finalRoot.appendingPathComponent(item.path)
             receipts[i] = try directoryReceipt(path: item.path, source: target)
         }
+        // SMB derives UF_HIDDEN from the name of the temporary root. The
+        // manifest describes the published name, including intentionally hidden sources.
+        if changed, !reserveInPlace, (try? parent.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false,
+           let root = receipts.firstIndex(where: { $0.path.isEmpty }) {
+            var sourceStat = stat()
+            guard lstat(inventory.root.path, &sourceStat) == 0 else { throw posix(inventory.root) }
+            let hidden = UInt32(UF_HIDDEN)
+            let finalHidden = destination.lastPathComponent.hasPrefix(".") ? hidden : sourceStat.st_flags & hidden
+            receipts[root].metadata.flags = (receipts[root].metadata.flags & ~hidden) | finalHidden
+        }
         if metadataWarnings > 3 { warning("\(metadataWarnings) éléments avec métadonnées partielles.") }
         if linkWarnings > 3 { warning("\(linkWarnings) liens dépendent de cibles externes, exclues ou absentes.") }
         try await checkpoint()
         let receipt = ArchiveReceipt(format: 1, generation: transaction.generation, date: Date(), archiveName: destination.lastPathComponent,
-                                     exclusions: exclusions, reservations: metadataWarnings + linkWarnings, items: receipts)
-        try transaction.publish(receipt, unchanged: !changed, expected: originalID)
+                                     exclusions: exclusions, reservations: metadataWarnings + linkWarnings, items: receipts,
+                                     contentReread: rereadContent)
+        preparationRoot = nil
+        try transaction.publish(receipt, unchanged: !changed, expected: originalID) { index, count, path in
+            status(.init(phase: .finalizing, fileName: "Mise en place · " + (path.isEmpty ? destination.lastPathComponent : path), processedBytes: 0, totalBytes: 0, itemNumber: index, itemCount: count))
+        }
         metrics.published = true
         status(.init(phase: .published, fileName: destination.lastPathComponent, processedBytes: total, totalBytes: total,
                      writtenFiles: metrics.writtenFiles, verifiedFiles: metrics.copiedFiles + metrics.reusedFiles, publishedFiles: metrics.copiedFiles + metrics.reusedFiles))
@@ -240,53 +333,61 @@ final class BackupTransferEngine {
         catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
     }
 
-    private func existingInventory(at url: URL, merge: Bool) throws -> BackupInventory? {
+    private func existingInventory(at url: URL, merge: Bool, refreshRegularFiles: Bool) throws -> BackupInventory? {
         guard merge, try identityIfPresent(url) != nil else { return nil }
-        return try BackupInventory.read(at: url, excluding: [], gentle: ioBytesPerSecond != nil)
+        return try BackupInventory.read(at: url, excluding: [], gentle: ioBytesPerSecond != nil, refreshRegularFiles: refreshRegularFiles)
     }
 
     private func metadataMatches(_ source: URL, _ destination: URL) throws -> Bool {
-        try ArchiveMetadata.read(source, rate: ioBytesPerSecond) == ArchiveMetadata.read(destination, rate: ioBytesPerSecond)
+        try ArchiveMetadata.read(source, rate: ioBytesPerSecond).matchesCopy(ArchiveMetadata.read(destination, rate: ioBytesPerSecond))
     }
 
-    private func preserveFile(_ entry: BackupEntry, to target: URL, parent: URL) async throws {
+    private func preserveFile(_ entry: BackupEntry, to target: URL, parent: URL, strictMetadata: Bool, remote: Bool) async throws {
         if clonefile(entry.url.path, target.path, UInt32(CLONE_NOFOLLOW)) == 0 {
             // A clone can inherit the staging directory’s group. Restore and check
             // the promised metadata before accepting the preserved file.
             if try !metadataMatches(entry.url, target) {
-                try copyMetadata(from: entry.url, to: target, strict: true)
+                try copyMetadata(from: entry.url, to: target, strict: strictMetadata)
             }
             return
         }
         guard [ENOTSUP, EXDEV, EINVAL, EPERM, ENOSYS].contains(errno) else { throw posix(target) }
         try checkSpace(at: parent, bytes: entry.bytes, force: true)
-        let input = try openSource(entry)
+        let input = try openSource(entry, allowListingTimeDrift: remote)
         defer { try? input.close() }
         let fd = open(target.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw posix(target) }
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? output.close() }
+        let reading = try descriptorIdentity(input, url: entry.url)
+        var written: Int64 = 0, checked: Int64 = 0
         var expected = SHA256(), actual = SHA256()
         while let data = try timed(\.readSeconds, { try input.read(upToCount: bufferBytes) }), !data.isEmpty {
             try await checkpoint()
             try timed(\.writeSeconds) { try output.write(contentsOf: data) }
+            written += Int64(data.count)
+            publish(.copying, entry: entry, bytes: written)
             expected.update(data: data)
             metrics.destinationReadBytes += Int64(data.count)
             metrics.writtenBytes += Int64(data.count)
             try await paceIO(Int64(data.count) * 2)
         }
         try timed(\.syncSeconds) { try output.synchronize() }
+        try output.close()
         let reader = try FileHandle(forReadingFrom: target)
         defer { try? reader.close() }
         while let data = try timed(\.readSeconds, { try reader.read(upToCount: bufferBytes) }), !data.isEmpty {
             try await checkpoint()
+            checked += Int64(data.count)
+            publish(.verifying, entry: entry, bytes: checked)
             actual.update(data: data)
             metrics.destinationReadBytes += Int64(data.count)
             try await paceIO(Int64(data.count))
         }
+        guard try descriptorIdentity(input, url: entry.url) == reading else { throw BackupEngineError.sourceChanged(entry.url) }
         guard actual.finalize() == expected.finalize() else { throw BackupEngineError.verificationFailed(target) }
-        try copyMetadata(from: entry.url, to: target, strict: true)
-        try timed(\.syncSeconds) { try output.synchronize() }
+        try copyMetadata(from: entry.url, to: target, strict: strictMetadata)
+        try timed(\.syncSeconds) { try reader.synchronize() }
     }
 
 
@@ -295,18 +396,27 @@ final class BackupTransferEngine {
         try await checkPause()
     }
 
-    private func openSource(_ entry: BackupEntry) throws -> FileHandle {
+    private func openSource(_ entry: BackupEntry, allowListingTimeDrift: Bool = false) throws -> FileHandle {
         let descriptor = open(entry.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw posix(entry.url) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        do { try validate(handle, entry) } catch { try? handle.close(); throw error }
+        do {
+            let opened = try descriptorIdentity(handle, url: entry.url)
+            guard opened == entry.identity || (allowListingTimeDrift && opened.sameRegularFile(as: entry.identity)) else {
+                throw BackupEngineError.sourceChanged(entry.url)
+            }
+        } catch { try? handle.close(); throw error }
         return handle
     }
 
     private func validate(_ handle: FileHandle, _ entry: BackupEntry) throws {
+        guard try descriptorIdentity(handle, url: entry.url) == entry.identity else { throw BackupEngineError.sourceChanged(entry.url) }
+    }
+
+    private func descriptorIdentity(_ handle: FileHandle, url: URL) throws -> BackupFileIdentity {
         var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0 else { throw posix(entry.url) }
-        guard BackupFileIdentity(info) == entry.identity else { throw BackupEngineError.sourceChanged(entry.url) }
+        guard fstat(handle.fileDescriptor, &info) == 0 else { throw posix(url) }
+        return BackupFileIdentity(info)
     }
 
     private func write(_ entry: BackupEntry, to destination: URL, onOpen: () throws -> Void) async throws {
@@ -319,22 +429,26 @@ final class BackupTransferEngine {
             if !queued { try? output.close(); try? FileManager.default.removeItem(at: temporary) }
         }
         try onOpen()
-        let input = try openSource(entry)
-        defer { try? input.close() }
         var digest = SHA256()
         var bytes: Int64 = 0
-        while let data = try timed(\.readSeconds, { try input.read(upToCount: bufferBytes) }), !data.isEmpty {
-            try await checkpoint()
-            digest.update(data: data)
-            try timed(\.writeSeconds) { try output.write(contentsOf: data) }
-            bytes += Int64(data.count)
-            metrics.sourceReadBytes += Int64(data.count)
-            metrics.writtenBytes += Int64(data.count)
-            try await paceIO(Int64(data.count) * 2)
-            publish(.copying, entry: entry, bytes: bytes, provisional: bytes)
+        if entry.bytes > 0 {
+            let input = try openSource(entry)
+            defer { try? input.close() }
+            while let data = try timed(\.readSeconds, { try input.read(upToCount: bufferBytes) }), !data.isEmpty {
+                try await checkpoint()
+                digest.update(data: data)
+                try timed(\.writeSeconds) { try output.write(contentsOf: data) }
+                bytes += Int64(data.count)
+                metrics.sourceReadBytes += Int64(data.count)
+                metrics.writtenBytes += Int64(data.count)
+                try await paceIO(Int64(data.count) * 2)
+                publish(.copying, entry: entry, bytes: bytes, provisional: bytes)
+            }
+            guard bytes == entry.bytes else { throw BackupEngineError.sourceChanged(entry.url) }
+            try validate(input, entry)
+        } else {
+            guard try BackupFileIdentity.read(entry.url) == entry.identity else { throw BackupEngineError.sourceChanged(entry.url) }
         }
-        guard bytes == entry.bytes else { throw BackupEngineError.sourceChanged(entry.url) }
-        try validate(input, entry)
         pending.append(PendingFile(entry: entry, destination: destination,
                                    digest: digest.finalize(), handle: output))
         metrics.writtenFiles += 1
@@ -348,6 +462,13 @@ final class BackupTransferEngine {
         try await checkpoint()
         try guardrail.validate()
         metrics.verificationBatches += 1
+        if !rereadContent {
+            try await finishSimpleBatch(guardrail)
+            pending.removeAll(keepingCapacity: true)
+            pendingBytes = 0
+            if completed < total { progress(completed, total) }
+            return
+        }
         // All writes in the batch precede the durability checks and sequential reads.
         // Keep fsync: especially important for delayed SMB writes. No F_FULLFSYNC,
         // global sync or cache disabling on the user's working volume.
@@ -359,30 +480,16 @@ final class BackupTransferEngine {
         for file in pending {
             try await checkpoint()
             try guardrail.validate()
-            let descriptor = open(file.destination.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else { throw posix(file.destination) }
-            let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            defer { try? input.close() }
-            var digest = SHA256()
-            var bytes: Int64 = 0
-            while let data = try timed(\.readSeconds, { try input.read(upToCount: bufferBytes) }), !data.isEmpty {
-                try await checkpoint()
-                digest.update(data: data)
-                bytes += Int64(data.count)
-                metrics.destinationReadBytes += Int64(data.count)
-                try await paceIO(Int64(data.count))
-                publish(.verifying, entry: file.entry, bytes: bytes)
-            }
-            guard bytes == file.entry.bytes, digest.finalize() == file.digest else {
-                throw BackupEngineError.verificationFailed(file.destination)
-            }
+            try await rereadAndSynchronize(file)
             guard try BackupFileIdentity.read(file.entry.url) == file.entry.identity else {
                 throw BackupEngineError.sourceChanged(file.entry.url)
             }
-            try copyMetadata(from: file.entry.url, to: file.destination)
-            verifiedTargets.append((file.destination, try BackupFileIdentity.read(file.destination)))
             fileReceipts.append(.init(path: file.entry.path, kind: "file", bytes: file.entry.bytes, sha256: file.digest.hexString, link: nil, metadata: try ArchiveMetadata.read(file.destination, rate: ioBytesPerSecond)))
-            try timed(\.syncSeconds) { try input.synchronize() }
+            let result = try BackupFileIdentity.read(file.destination)
+            guard result.isRegular, result.size == file.entry.bytes else {
+                throw BackupEngineError.verificationFailed(file.destination)
+            }
+            verifiedTargets.append((file.destination, result))
             completed += file.entry.bytes
             metrics.copiedFiles += 1
         }
@@ -391,15 +498,80 @@ final class BackupTransferEngine {
         if completed < total { progress(completed, total) }
     }
 
-    private func identical(_ entry: BackupEntry, _ destination: URL) async throws -> String? {
-        let input = try openSource(entry)
+    private func finishSimpleBatch(_ guardrail: BackupDestinationGuard) async throws {
+        let rate = ioBytesPerSecond
+        let portable = allowMetadataReservations
+        try await withThrowingTaskGroup(of: CompletedFile.self) { group in
+            var remaining = pending.makeIterator()
+            func submit() {
+                guard let file = remaining.next() else { return }
+                group.addTask { [checkPause] in
+                    try await checkPause()
+                    try Task.checkCancellation()
+                    let start = ProcessInfo.processInfo.systemUptime
+                    try file.handle.synchronize()
+                    try file.handle.close()
+                    let syncSeconds = ProcessInfo.processInfo.systemUptime - start
+                    try guardrail.validate()
+                    let (metadata, warning) = try Self.applyMetadata(from: file.entry.url, to: file.destination,
+                                                                       portable: portable, rate: rate)
+                    let identity = try BackupFileIdentity.read(file.destination)
+                    guard identity.isRegular, identity.size == file.entry.bytes else {
+                        throw BackupEngineError.verificationFailed(file.destination)
+                    }
+                    let receipt = ArchiveReceipt.Item(path: file.entry.path, kind: "file", bytes: file.entry.bytes,
+                        sha256: file.digest.hexString, link: nil, metadata: try metadata ?? ArchiveMetadata.read(file.destination, rate: rate))
+                    return CompletedFile(target: file.destination, identity: identity, receipt: receipt,
+                                         warning: warning, syncSeconds: syncSeconds)
+                }
+            }
+            for _ in 0..<completionWidth { submit() }
+            for try await file in group {
+                recordMetadataWarning(file.warning)
+                verifiedTargets.append((file.target, file.identity))
+                fileReceipts.append(file.receipt)
+                completed += file.identity.size
+                metrics.copiedFiles += 1
+                metrics.syncSeconds += file.syncSeconds
+                submit()
+            }
+        }
+    }
+
+    private func rereadAndSynchronize(_ file: PendingFile) async throws {
+        if allowMetadataReservations { try copyMetadata(from: file.entry.url, to: file.destination) }
+        let descriptor = open(file.destination.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posix(file.destination) }
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? input.close() }
+        var digest = SHA256()
+        var bytes: Int64 = 0
+        while let data = try timed(\.readSeconds, { try input.read(upToCount: bufferBytes) }), !data.isEmpty {
+            try await checkpoint()
+            digest.update(data: data)
+            bytes += Int64(data.count)
+            metrics.destinationReadBytes += Int64(data.count)
+            try await paceIO(Int64(data.count))
+            publish(.verifying, entry: file.entry, bytes: bytes)
+        }
+        guard bytes == file.entry.bytes, digest.finalize() == file.digest else {
+            throw BackupEngineError.verificationFailed(file.destination)
+        }
+        if !allowMetadataReservations { try copyMetadata(from: file.entry.url, to: file.destination) }
+        try timed(\.syncSeconds) { try input.synchronize() }
+        try input.close()
+    }
+
+    private func identical(_ entry: BackupEntry, _ destination: URL, allowListingTimeDrift: Bool = false) async throws -> String? {
+        let input = try openSource(entry, allowListingTimeDrift: allowListingTimeDrift)
         defer { try? input.close() }
         let descriptor = open(destination.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw posix(destination) }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? output.close() }
         var digest = SHA256()
-        let before = try BackupFileIdentity.read(destination)
+        let sourceBefore = try descriptorIdentity(input, url: entry.url)
+        let before = try descriptorIdentity(output, url: destination)
         var bytes: Int64 = 0
         while true {
             try await checkpoint()
@@ -414,8 +586,9 @@ final class BackupTransferEngine {
             bytes += Int64(a.count)
             publish(.comparing, entry: entry, bytes: bytes)
         }
-        try validate(input, entry)
-        guard before == (try BackupFileIdentity.read(destination)), bytes == entry.bytes else {
+        guard try descriptorIdentity(input, url: entry.url) == sourceBefore else { throw BackupEngineError.sourceChanged(entry.url) }
+        guard before == (try descriptorIdentity(output, url: destination)),
+              before.sameRegularFile(as: try BackupFileIdentity.read(destination)), bytes == entry.bytes else {
             throw BackupEngineError.verificationFailed(destination)
         }
         return digest.finalize().hexString
@@ -463,27 +636,42 @@ final class BackupTransferEngine {
         }
     }
 
+    private var allowMetadataReservations = false
+
     private func copyMetadata(from source: URL, to destination: URL, strict: Bool = false) throws {
+        let (_, note) = try Self.applyMetadata(from: source, to: destination, strict: strict,
+                                               portable: allowMetadataReservations, rate: ioBytesPerSecond)
+        recordMetadataWarning(note)
+    }
+
+    private func recordMetadataWarning(_ note: String?) {
+        guard let note else { return }
+        metadataWarnings += 1
+        if metadataWarnings <= 3 { warning(note) }
+    }
+
+    private static func applyMetadata(from source: URL, to destination: URL, strict: Bool = false,
+                                      portable: Bool, rate: Int64?) throws -> (ArchiveMetadata?, String?) {
         if copyfile(source.path, destination.path, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC | COPYFILE_NOFOLLOW_DST)) == 0 {
-            if try metadataMatches(source, destination) { return }
-            if strict { throw BackupEngineError.verificationFailed(destination) }
-            metadataWarnings += 1
-            if metadataWarnings <= 3 { warning("Métadonnées différentes sur " + destination.path) }
-            return
+            let result = try ArchiveMetadata.read(destination, rate: rate)
+            let fields = try ArchiveMetadata.read(source, rate: rate).differences(from: result)
+            if fields.isEmpty { return (result, nil) }
+            let detail = fields.joined(separator: ", ") + " — " + destination.path
+            if strict { throw BackupIssue("Métadonnées non conservées pendant la fusion : " + detail) }
+            return (result, "Métadonnées différentes : " + detail)
         }
         // Unsupported ACL/xattrs on exFAT/SMB must not be silently claimed preserved.
         let error = errno
-        if strict || error != ENOTSUP && error != EOPNOTSUPP && error != EINVAL && error != EPERM {
-            throw posix(destination, code: error)
+        if strict || ![ENOTSUP, EOPNOTSUPP, EINVAL, EPERM].contains(error) &&
+            !(portable && error == EACCES) {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: destination.path,
+                NSLocalizedDescriptionKey: "\(String(cString: strerror(error))) : \(destination.path)"])
         }
         let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
         if attributes[.type] as? FileAttributeType != .typeSymbolicLink, let modified = attributes[.modificationDate] {
             try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: destination.path)
         }
-        metadataWarnings += 1
-        if metadataWarnings <= 3 {
-            warning("Métadonnées partiellement prises en charge sur \(destination.path) (ACL/attributs étendus). Le contenu a été vérifié.")
-        }
+        return (nil, "Métadonnées partiellement prises en charge sur \(destination.path) (ACL et attributs étendus).")
     }
 
     private func posix(_ url: URL, code: Int32 = errno) -> Error {

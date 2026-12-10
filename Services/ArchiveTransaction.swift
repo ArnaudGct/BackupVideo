@@ -11,6 +11,13 @@ final class ArchiveTransaction {
         let newInode: UInt64?
         var stagingInode: UInt64? = nil
         let unchanged: Bool
+        var reservedInPlace: Bool? = nil
+        var reservation: MoveReservation? = nil
+    }
+    private struct MoveReservation: Codable {
+        let name: String
+        let inode: UInt64
+        let directory: Bool
     }
     let destination: URL
     let state: URL
@@ -19,10 +26,11 @@ final class ArchiveTransaction {
     private let stateHandle: FileHandle
     private let lock: FileHandle
     private let fm = FileManager.default
+    private let reserveInPlace: Bool
     private var publishing = false
     private var ownsStage = false
     private var stageInode: UInt64?
-    var staging: URL { sibling("staging", generation) }
+    var staging: URL { reserveInPlace ? destination : sibling("staging", generation) }
     var manifest: URL { state.appendingPathComponent("manifest.json") }
     private var journal: URL { state.appendingPathComponent("transaction.json") }
     private var pending: URL { state.appendingPathComponent("pending.json") }
@@ -33,8 +41,21 @@ final class ArchiveTransaction {
         return destination.deletingLastPathComponent().appendingPathComponent(".BackupVideo-" + String(digest.prefix(24)))
     }
 
-    init(_ destination: URL, readOnly: Bool = false) throws {
+    static func recoverInterruptedPortableCopy(at destination: URL) throws {
+        let journal = stateURL(for: destination).appendingPathComponent("transaction.json")
+        do {
+            guard try BackupFileIdentity.read(journal).isRegular else {
+                throw BackupEngineError.recoveryRequired(journal)
+            }
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return
+        }
+        _ = try ArchiveTransaction(destination, reserveInPlace: true)
+    }
+
+    init(_ destination: URL, readOnly: Bool = false, reserveInPlace: Bool = false) throws {
         self.destination = destination
+        self.reserveInPlace = reserveInPlace
         state = Self.stateURL(for: destination)
         let parent = destination.deletingLastPathComponent()
         let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -98,12 +119,23 @@ final class ArchiveTransaction {
     }
     func begin() throws {
         guard try inode(staging) == nil else { throw BackupEngineError.unsupported(staging) }
-        try write(Intent(generation: generation, oldInode: try inode(destination), newInode: nil, unchanged: false), at: journal)
+        try write(Intent(generation: generation, oldInode: try inode(destination), newInode: nil,
+                         unchanged: false, reservedInPlace: reserveInPlace), at: journal)
         ownsStage = true
     }
+
+    func reserveDirectory() throws {
+        guard reserveInPlace else { try fm.createDirectory(at: staging, withIntermediateDirectories: false); return }
+        try validateBindings()
+        guard mkdirat(parentHandle.fileDescriptor, destination.lastPathComponent, 0o700) == 0 else {
+            throw BackupEngineError.nameCollision(destination.path)
+        }
+    }
+
     func recordStage() throws {
         stageInode = try BackupFileIdentity.read(staging).inode
-        try write(Intent(generation: generation, oldInode: try inode(destination), newInode: nil, stagingInode: stageInode, unchanged: false), at: journal)
+        try write(Intent(generation: generation, oldInode: reserveInPlace ? nil : try inode(destination),
+                         newInode: nil, stagingInode: stageInode, unchanged: false, reservedInPlace: reserveInPlace), at: journal)
     }
     private func discardOwned(_ url: URL, allowed: [UInt64?]) throws {
         try validateBindings()
@@ -113,6 +145,9 @@ final class ArchiveTransaction {
     }
     func abortPreparation() {
         guard ownsStage, !publishing else { return }
+        // A portable directory is visible to other clients. Keep the reservation
+        // and journal instead of deleting any files those clients may have added.
+        if reserveInPlace { return }
         do { try discardOwned(staging, allowed: [stageInode]); try discard(pending); try discard(journal) }
         catch { /* The journal remains for recovery. */ }
     }
@@ -127,40 +162,112 @@ final class ArchiveTransaction {
         try Self.syncDirectory(state)
     }
 
-    func publish(_ receipt: ArchiveReceipt, unchanged: Bool, expected: BackupFileIdentity?) throws {
+    func publish(_ receipt: ArchiveReceipt, unchanged: Bool, expected: BackupFileIdentity?, onItem: (Int, Int, String) -> Void = { _, _, _ in }) throws {
         let observed = try DestinationExpectation.capture(destination)
-        try observed.validate(expected)
+        if reserveInPlace {
+            guard expected == nil, !unchanged, let stageInode, try inode(destination) == stageInode
+            else { throw BackupEngineError.recoveryRequired(destination) }
+        } else {
+            try observed.validate(expected)
+        }
         let old = expected?.inode
         let staged = try inode(staging)
         guard unchanged ? old != nil : staged != nil else { throw BackupEngineError.unavailable(staging) }
         try write(receipt, at: pending)
-        let intent = Intent(generation: generation, oldInode: old, newInode: unchanged ? old : staged, stagingInode: staged, unchanged: unchanged)
+        let intent = Intent(generation: generation, oldInode: old, newInode: unchanged ? old : staged,
+                            stagingInode: staged, unchanged: unchanged, reservedInPlace: reserveInPlace)
         try write(intent, at: journal)
         publishing = true
-        if !unchanged {
+        if !unchanged && !reserveInPlace {
             if old == nil {
-                guard exclusiveMove(staging, destination) == 0 else { throw BackupEngineError.unavailable(destination) }
+                try moveExclusively(staging, to: destination, intent: intent)
             } else if renameatx_np(parentHandle.fileDescriptor, staging.lastPathComponent, parentHandle.fileDescriptor, destination.lastPathComponent, UInt32(RENAME_SWAP)) != 0 {
-                guard [ENOTSUP, EOPNOTSUPP, EINVAL, ENOSYS].contains(errno) else { throw BackupEngineError.unavailable(destination) }
+                guard Self.unsupportedRename(errno) else { throw posixError(destination) }
                 let previous = sibling("previous", generation)
-                guard try inode(previous) == nil, exclusiveMove(destination, previous) == 0 else { throw BackupEngineError.unavailable(previous) }
+                try moveExclusively(destination, to: previous, intent: intent)
                 try Self.syncDirectory(destination.deletingLastPathComponent())
-                if exclusiveMove(staging, destination) != 0 {
-                    guard exclusiveMove(previous, destination) == 0 else { throw BackupEngineError.recoveryRequired(previous) }
-                    throw BackupEngineError.unavailable(destination)
+                do {
+                    try moveExclusively(staging, to: destination, intent: intent)
+                } catch {
+                    // Recovery also handles a crash between the two moves.
+                    try recover()
+                    throw error
                 }
             }
         }
-        try finish(intent)
+        try finish(intent, onItem: onItem)
     }
 
-    private func exclusiveMove(_ source: URL, _ target: URL) -> Int32 {
-        renameatx_np(parentHandle.fileDescriptor, source.lastPathComponent, parentHandle.fileDescriptor, target.lastPathComponent, UInt32(RENAME_EXCL))
+    private static func unsupportedRename(_ code: Int32) -> Bool {
+        [ENOTSUP, EOPNOTSUPP, EINVAL, ENOSYS].contains(code)
     }
 
-    private func finish(_ intent: Intent) throws {
+    private func posixError(_ url: URL, code: Int32 = errno) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+            NSFilePathErrorKey: url.path, NSLocalizedDescriptionKey: String(cString: strerror(code)) + " — " + url.path
+        ])
+    }
+
+    private func moveExclusively(_ source: URL, to target: URL, intent: Intent) throws {
+        try validateBindings()
+        let fd = parentHandle.fileDescriptor
+        let from = source.lastPathComponent, to = target.lastPathComponent
+        if renameatx_np(fd, from, fd, to, UInt32(RENAME_EXCL)) == 0 { return }
+        guard Self.unsupportedRename(errno) else { throw posixError(target) }
+
+        // SMB and exFAT can implement POSIX rename but reject RENAME_EXCL.
+        // Reserve the name exclusively, then replace only our empty reservation.
+        let sourceID = try BackupFileIdentity.read(source)
+        guard sourceID.isDirectory || sourceID.isRegular else { throw BackupEngineError.unsupported(source) }
+        if sourceID.isDirectory {
+            guard mkdirat(fd, to, 0o700) == 0 else { throw posixError(target) }
+        } else {
+            let placeholder = openat(fd, to, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard placeholder >= 0 else { throw posixError(target) }
+            close(placeholder)
+        }
+        let placeholder = try BackupFileIdentity.read(target)
+        let reservation = MoveReservation(name: to, inode: placeholder.inode, directory: sourceID.isDirectory)
+        var recorded = intent
+        recorded.reservation = reservation
+        do {
+            try write(recorded, at: journal)
+            guard try BackupFileIdentity.read(target) == placeholder, try BackupFileIdentity.read(source) == sourceID else {
+                throw BackupEngineError.recoveryRequired(target)
+            }
+            guard renameat(fd, from, fd, to) == 0 else { throw posixError(target) }
+        } catch {
+            try releaseReservation(reservation, intent: intent)
+            throw error
+        }
+    }
+
+    private func releaseReservation(_ reservation: MoveReservation, intent: Intent) throws {
+        let previous = sibling("previous", intent.generation)
+        guard reservation.name == destination.lastPathComponent || reservation.name == previous.lastPathComponent else {
+            throw BackupEngineError.recoveryRequired(state)
+        }
+        let url = destination.deletingLastPathComponent().appendingPathComponent(reservation.name)
+        guard try inode(url) == reservation.inode else { return }
+        let id = try BackupFileIdentity.read(url)
+        guard reservation.directory ? id.isDirectory : (id.isRegular && id.size == 0),
+              unlinkat(parentHandle.fileDescriptor, reservation.name, reservation.directory ? AT_REMOVEDIR : 0) == 0 else {
+            throw BackupEngineError.recoveryRequired(url)
+        }
+    }
+
+    private func finish(_ intent: Intent, onItem: (Int, Int, String) -> Void = { _, _, _ in }) throws {
         try validateBindings()
         try Self.syncDirectory(destination.deletingLastPathComponent())
+        guard let installedInode = intent.newInode, try inode(destination) == installedInode else {
+            throw BackupEngineError.recoveryRequired(destination)
+        }
+        if !intent.unchanged && intent.reservedInPlace != true && intent.oldInode != nil {
+            let url = try inode(pending) == nil ? manifest : pending
+            let receipt = try JSONDecoder().decode(ArchiveReceipt.self, from: Data(contentsOf: url))
+            guard receipt.generation == intent.generation else { throw BackupEngineError.recoveryRequired(state) }
+            try receipt.verifyPublishedPaths(at: destination, onItem: onItem)
+        }
         try installReceipt()
         let installed = try JSONDecoder().decode(ArchiveReceipt.self, from: Data(contentsOf: manifest))
         guard installed.generation == intent.generation else { throw BackupEngineError.recoveryRequired(state) }
@@ -176,13 +283,25 @@ final class ArchiveTransaction {
         guard let intent = try? JSONDecoder().decode(Intent.self, from: Data(contentsOf: journal)) else { throw BackupEngineError.recoveryRequired(state) }
         let stage = sibling("staging", intent.generation)
         let previous = sibling("previous", intent.generation)
+        if let reservation = intent.reservation { try releaseReservation(reservation, intent: intent) }
         let current = try inode(destination)
         if let new = intent.newInode, current == new {
             try finish(intent)
             return
         }
+        if intent.reservedInPlace == true, let current {
+            guard reserveInPlace, intent.newInode == nil, current == intent.stagingInode,
+                  try BackupFileIdentity.read(destination).isDirectory else {
+                throw BackupEngineError.recoveryRequired(destination)
+            }
+            try preserveInterruptedDirectory(inode: current)
+            try discard(pending)
+            try discard(journal)
+            try Self.syncDirectory(state)
+            return
+        }
         if current == nil, let old = intent.oldInode, try inode(previous) == old {
-            guard exclusiveMove(previous, destination) == 0 else { throw BackupEngineError.recoveryRequired(previous) }
+            try moveExclusively(previous, to: destination, intent: intent)
             try Self.syncDirectory(destination.deletingLastPathComponent())
         } else if current != intent.oldInode {
             throw BackupEngineError.recoveryRequired(state)
@@ -191,6 +310,25 @@ final class ArchiveTransaction {
         try discardOwned(stage, allowed: [intent.stagingInode, intent.newInode])
         try discard(pending)
         try discard(journal)
+    }
+
+    private func preserveInterruptedDirectory(inode expected: UInt64) throws {
+        try validateBindings()
+        let name = "interrompu-" + UUID().uuidString
+        let holding = state.appendingPathComponent(name)
+        guard mkdirat(stateHandle.fileDescriptor, name, 0o700) == 0 else {
+            throw BackupEngineError.recoveryRequired(destination)
+        }
+        let fd = openat(stateHandle.fileDescriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BackupEngineError.recoveryRequired(holding) }
+        defer { close(fd) }
+        guard try inode(destination) == expected,
+              renameat(parentHandle.fileDescriptor, destination.lastPathComponent, fd, "copie-partielle") == 0 else {
+            throw BackupEngineError.recoveryRequired(destination)
+        }
+        try Self.syncDirectory(holding)
+        try Self.syncDirectory(state)
+        try Self.syncDirectory(destination.deletingLastPathComponent())
     }
 
     func loadReceipt() throws -> ArchiveReceipt {

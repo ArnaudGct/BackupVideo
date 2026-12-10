@@ -55,9 +55,44 @@ struct ArchiveMetadata: Codable, Equatable, Sendable {
     let group: UInt32
     let modifiedSeconds: Int64?
     let modifiedNanos: Int64?
-    let flags: UInt32
+    var flags: UInt32
     let acl: String
     var attributes: [String: String]
+
+    // Retain the full digest for existing receipts. For a recognized quarantine
+    // record, macOS can rewrite the timestamp and agent on a copy.
+    var quarantineIdentity: String?
+
+    private static func quarantineIdentity(for data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        let fields = text.split(separator: ";", omittingEmptySubsequences: false)
+        guard fields.count == 4, fields[0].count == 4, UInt16(fields[0], radix: 16) != nil,
+              fields[1].count == 8, UInt32(fields[1], radix: 16) != nil else { return nil }
+        let event = UUID(uuidString: String(fields[3]))
+        guard fields[3].isEmpty || event != nil else { return nil }
+        let identity = String(fields[0]) + ";" + (event?.uuidString ?? "")
+        return SHA256.hash(data: Data(identity.utf8)).hexString
+    }
+
+    func matchesCopy(_ other: Self) -> Bool {
+        differences(from: other).isEmpty
+    }
+
+    func differences(from other: Self) -> [String] {
+        var fields: [String] = []
+        if mode != other.mode { fields.append("permissions") }
+        if owner != other.owner { fields.append("propriétaire") }
+        if group != other.group { fields.append("groupe") }
+        if modifiedSeconds != other.modifiedSeconds || modifiedNanos != other.modifiedNanos { fields.append("date de modification") }
+        if flags != other.flags { fields.append("indicateurs du fichier") }
+        if acl != other.acl { fields.append("droits d’accès (ACL)") }
+        for name in Set(attributes.keys).union(other.attributes.keys).sorted() where attributes[name] != other.attributes[name] {
+            if name == "com.apple.quarantine", attributes[name] != nil, other.attributes[name] != nil,
+               let identity = quarantineIdentity, identity == other.quarantineIdentity { continue }
+            fields.append(name == "com.apple.quarantine" ? "marquage de quarantaine macOS" : name)
+        }
+        return fields
+    }
 
     static func read(_ url: URL, rate: Int64? = nil) throws -> Self {
         var st = stat()
@@ -68,6 +103,7 @@ struct ArchiveMetadata: Codable, Equatable, Sendable {
         var names = [CChar](repeating: 0, count: length)
         if length > 0, listxattr(url.path, &names, length, options) != length { throw BackupEngineError.sourceChanged(url) }
         var values: [String: String] = [:]
+        var quarantine: String?
         for bytes in names.split(separator: 0) {
             let name = String(decoding: bytes.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             // The OS assigns provenance independently to the destination.
@@ -93,6 +129,7 @@ struct ArchiveMetadata: Codable, Equatable, Sendable {
                 var data = Data(count: size)
                 let count = data.withUnsafeMutableBytes { getxattr(url.path, name, $0.baseAddress, size, 0, options) }
                 guard count == size else { throw BackupEngineError.sourceChanged(url) }
+                if name == "com.apple.quarantine" { quarantine = quarantineIdentity(for: data) }
                 digest.update(data: data)
             }
             values[name] = digest.finalize().hexString
@@ -110,7 +147,7 @@ struct ArchiveMetadata: Codable, Equatable, Sendable {
         return Self(mode: st.st_mode & 0o7777, owner: st.st_uid, group: st.st_gid,
                     modifiedSeconds: (st.st_mode & S_IFMT) == S_IFLNK ? nil : Int64(st.st_mtimespec.tv_sec),
                     modifiedNanos: (st.st_mode & S_IFMT) == S_IFLNK ? nil : Int64(st.st_mtimespec.tv_nsec),
-                    flags: st.st_flags & ~UInt32(UF_COMPRESSED), acl: aclText, attributes: values)
+                    flags: st.st_flags & ~UInt32(UF_COMPRESSED), acl: aclText, attributes: values, quarantineIdentity: quarantine)
     }
 }
 
@@ -121,7 +158,7 @@ struct ArchiveReceipt: Codable {
         let bytes: Int64
         let sha256: String?
         let link: String?
-        let metadata: ArchiveMetadata
+        var metadata: ArchiveMetadata
         var internalLink: Bool? = nil
     }
     let format: Int
@@ -131,10 +168,35 @@ struct ArchiveReceipt: Codable {
     let exclusions: [String]
     var reservations: Int
     let items: [Item]
+    var contentReread: Bool? = nil
     // Audit-only observation. The portable manifest remains at format 1.
     var accessGrantObserved = false
     private enum CodingKeys: String, CodingKey {
-        case format, generation, date, archiveName, exclusions, reservations, items
+        case format, generation, date, archiveName, exclusions, reservations, items, contentReread
+    }
+
+    /// Content was verified during preparation. Confirm that each promised path
+    /// survived the directory switch before committing the receipt.
+    func verifyPublishedPaths(at root: URL, onItem: (Int, Int, String) -> Void = { _, _, _ in }) throws {
+        var lastUpdate = -Double.infinity
+        for (index, item) in items.enumerated() {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastUpdate >= 0.25 || index == items.count - 1 {
+                onItem(index + 1, items.count, item.path)
+                lastUpdate = now
+            }
+            if !item.path.isEmpty { try BackupInventory.validateRelativePath(item.path) }
+            let url = item.path.isEmpty ? root : root.appendingPathComponent(item.path)
+            let id = try BackupFileIdentity.read(url)
+            switch item.kind {
+            case "file" where id.isRegular && id.size == item.bytes: continue
+            case "directory" where id.isDirectory: continue
+            case "link" where id.isLink:
+                if try FileManager.default.destinationOfSymbolicLink(atPath: url.path) == item.link { continue }
+            default: break
+            }
+            throw BackupEngineError.verificationFailed(url)
+        }
     }
 
     /// Audit from the destination alone, including zero-byte files and empty folders.
@@ -156,7 +218,13 @@ struct ArchiveReceipt: Codable {
         var last = -Double.infinity
         var observed: [(URL, BackupFileIdentity)] = []
         var addedAccessGrants = 0
-        for item in items {
+        for (index, item) in items.enumerated() {
+            let time = ProcessInfo.processInfo.systemUptime
+            if time - last >= 0.25 || index == items.count - 1 {
+                status(.init(phase: .verifying, fileName: item.path, processedBytes: 0, totalBytes: item.bytes,
+                             itemNumber: index + 1, itemCount: items.count))
+                last = time
+            }
             try Task.checkCancellation()
             try await checkPause()
             if !item.path.isEmpty { try BackupInventory.validateRelativePath(item.path) }
@@ -201,7 +269,7 @@ struct ArchiveReceipt: Codable {
                     if let rate, rate > 0 { try await Task.sleep(nanoseconds: UInt64(Double(data.count) / Double(rate) * 1e9)) }
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - last >= 0.25 {
-                        status(.init(phase: .verifying, fileName: item.path, processedBytes: count, totalBytes: item.bytes))
+                        status(.init(phase: .verifying, fileName: item.path, processedBytes: count, totalBytes: item.bytes, itemNumber: index + 1, itemCount: items.count))
                         last = now
                     }
                 }
@@ -215,7 +283,7 @@ struct ArchiveReceipt: Codable {
                actualMetadata.attributes.removeValue(forKey: "com.apple.macl") != nil {
                 addedAccessGrants += 1
             }
-            guard actualMetadata == item.metadata else { throw BackupEngineError.verificationFailed(target) }
+            guard actualMetadata.matchesCopy(item.metadata) else { throw BackupEngineError.metadataMismatch(target) }
             guard try BackupFileIdentity.read(target) == id else { throw BackupEngineError.verificationFailed(target) }
             observed.append((target, id))
         }

@@ -16,6 +16,19 @@ struct ArchiveSettingsView: View {
                 }
                 Button { viewModel.addSourceURL() } label: { Label("Ajouter une origine", systemImage: "folder.badge.plus") }
             }
+            StudioSettingsSection("Sauvegardes automatiques") {
+                Text("Si le dossier de destination existe déjà")
+                ValueChoice(prompt: "Action en cas de dossier existant", icon: "folder", selection: $viewModel.collisionPolicy,
+                            values: CollisionPolicy.allCases, name: { $0.title })
+                Text(viewModel.collisionPolicy.explanation).foregroundStyle(.secondary)
+            }
+            StudioSettingsSection("Icône du Dock") {
+                ValueChoice(prompt: "Progression dans le Dock", icon: "chart.pie", selection: $viewModel.dockScope,
+                            values: DockScope.allCases, name: { $0.title })
+                if viewModel.dockScope != .hidden {
+                    Text("La pastille indique le nombre de montages restants, montage en cours compris.").foregroundStyle(.secondary)
+                }
+            }
             StudioSettingsSection("Mises à jour") {
                 Text(verbatim: "Version installée : \(updates.installed)")
                 Button("Rechercher les mises à jour") { Task { await updates.check(manual: true) } }

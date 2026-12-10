@@ -159,11 +159,11 @@ struct InternalStructureConfigView: View {
                                      path: ([rootTitle] + selectedPath).joined(separator: " › "),
                                      onCancel: cancelFolderConfiguration, onSave: saveFolderConfiguration)
         }
-        .alert("Supprimer cette sauvegarde ?", isPresented: $showDeleteConfirmation) {
+        .alert("Retirer ce dossier du plan ?", isPresented: $showDeleteConfirmation) {
             Button("Annuler", role: .cancel) { }
-            Button("Supprimer", role: .destructive) { deleteSelection() }
+            Button("Retirer du plan", role: .destructive) { deleteSelection() }
         } message: {
-            Text("Le dossier et ses destinations configurées seront retirés de BackupVideo. Aucun fichier présent sur vos disques ne sera supprimé.")
+            Text("Les fichiers restent sur vos disques. Les prochaines sauvegardes utiliseront le plan modifié.")
         }
     }
 

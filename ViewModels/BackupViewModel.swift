@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-enum CollisionResolution {
+enum CollisionResolution: String {
     case replace
     case merge
     case skip
@@ -33,7 +33,20 @@ class BackupViewModel {
     var projects: [VideoProject] = [] {
         didSet { ProjectStateStore.shared.save(projects) }
     }
-    var progress = BackupProgress()
+    var progress = BackupProgress() { didSet { updateDock() } }
+    var collisionPolicy = CollisionPolicy(rawValue: UserDefaults.standard.string(forKey: "collisionPolicy") ?? "") ?? .merge {
+        didSet { UserDefaults.standard.set(collisionPolicy.rawValue, forKey: "collisionPolicy") }
+    }
+    var dockScope = DockScope(rawValue: UserDefaults.standard.string(forKey: "dockScope") ?? "") ?? .session {
+        didSet { UserDefaults.standard.set(dockScope.rawValue, forKey: "dockScope"); updateDock() }
+    }
+
+    private func updateDock() {
+        let p = progress
+        let count = p.isRunning && dockScope != .hidden ? max(0, p.totalProjects - p.completedProjects) : 0
+        let fraction = dockScope == .project ? p.work.projectFraction : p.work.sessionFraction
+        BackupDock.shared.update(count: count, progress: count > 0 && p.work.sessionBytes > 0 ? floor(fraction * 100) / 100 : nil)
+    }
 
     var customBackupCategories: [CustomBackupCategory] = [] {
         didSet { saveCustomBackupCategories() }
@@ -243,7 +256,9 @@ class BackupViewModel {
             defer { progress.isRunning = false; backupTask = nil }
             do {
                 let receipt = try await fileManagerService.verifyArchive(at: archive, receiptURL: portable, rate: rate, checkPause: pauseCheckpoint, status: displayStatus)
-                archiveAuditMessage = "\(receipt.items.count) éléments contrôlés depuis l’archive. \(receipt.reservations) réserve(s), \(receipt.exclusions.count) exclusion(s)."
+                archiveAuditMessage = "\(receipt.items.count) éléments contrôlés."
+                if receipt.reservations > 0 { archiveAuditMessage += " Avertissements : \(receipt.reservations)." }
+                if !receipt.exclusions.isEmpty { archiveAuditMessage += " Dossiers exclus : \(receipt.exclusions.count)." }
                 if receipt.accessGrantObserved {
                     archiveAuditMessage += " macOS a ajouté une autorisation d’accès au dossier depuis sa sélection dans le Finder. Les autres métadonnées et les contenus ont été contrôlés."
                 }
@@ -262,9 +277,13 @@ class BackupViewModel {
 
     func pauseBackup() {
         progress.isPaused = true
+        progress.work.setWaiting(true)
     }
     
     func resumeBackup() {
+        progress.work.setWaiting(collisionAlert != nil)
+        lastProgressDate = nil
+        lastCopiedBytes = progress.copiedBytes
         progress.pauseAcknowledged = false
         progress.isPaused = false
     }
@@ -274,13 +293,14 @@ class BackupViewModel {
         progress.pauseAcknowledged = false
         progress.isPaused = false
         backupTask?.cancel()
-        resolveCollision(.skip)
+        if let sheet = collisionAlert?.window {
+            if let parent = sheet.sheetParent { parent.endSheet(sheet, returnCode: .abort) }
+            else if NSApp.modalWindow === sheet { NSApp.stopModal(withCode: .abort) }
+        }
     }
     
-    var showCollisionDialog: Bool = false
-    var collisionMessage: String = ""
-    var collisionResolutionContinuation: CheckedContinuation<CollisionResolution, Never>?
-    
+    private var collisionAlert: NSAlert?
+
     var showErrorAlert: Bool = false
     var errorMessage: String = ""
     
@@ -501,6 +521,7 @@ class BackupViewModel {
         let snapshot = selectedProjects.map { $0.customSettings ?? globalSettings }
         activeIOLimit = gentleDiskMode ? 80 * 1_048_576 : nil
         
+        progress = BackupProgress()
         progress.isRunning = true
         progress.isStopped = false
         progress.pauseAcknowledged = false
@@ -559,7 +580,20 @@ class BackupViewModel {
                 }
             }
             try Task.checkCancellation()
-            for plan in plans {
+            progress.measuringPlan = true
+            let sizes = try await fileManagerService.plannedBytes(plans, checkPause: checkPause) { [weak self] detail in
+                Task { @MainActor in
+                    guard let self, self.progress.measuringPlan else { return }
+                    self.progress.planDetail = detail
+                    self.progress.lastActivity = Date()
+                }
+            }
+            progress.measuringPlan = false
+            progress.work.sessionBytes = sizes.flatMap { $0 }.reduce(0, +)
+            progress.work.started = Date()
+            for (projectIndex, plan) in plans.enumerated() {
+                progress.work.projectBytes = sizes[projectIndex].reduce(0, +)
+                progress.work.projectSettled = 0
                 try await checkPause()
                 let project = plan.project
                 processing = project
@@ -571,12 +605,18 @@ class BackupViewModel {
                 var fullArchives: [URL] = []
                 log("Début du traitement de \(project.projectName)...", type: .info)
                 if plan.jobs.isEmpty { errors.append("Aucune sauvegarde activée avec une destination.") }
-                for job in plan.jobs {
+                for (jobIndex, job) in plan.jobs.enumerated() {
                     try await checkPause()
+                    resetSpeedTracker()
+                    progress.work.jobBytes = sizes[projectIndex][jobIndex]
+                    defer {
+                        progress.work.finishJob()
+                        transferGeneration = UUID()
+                    }
                     progress.currentDestination = job.destination
                     progress.currentItemName = "\(project.projectName) (\(job.label))"
                     do {
-                        let expected = try DestinationExpectation.capture(job.destination)
+                        let expected = try await fileManagerService.prepareDestination(source: job.source, destination: job.destination)
                         let resolution = try await handleCollision(sourceURL: job.source, destURL: job.destination, itemName: job.label, expected: expected)
                         try Task.checkCancellation()
                         if resolution == .skip {
@@ -663,6 +703,7 @@ class BackupViewModel {
         let candidates = report.cleanupEligibleProjects
         let archives = verifiedFullArchives
         showReportDialog = false
+        progress = BackupProgress()
         progress.isRunning = true
         progress.operationStatus = "Vérification avant déplacement à la corbeille"
         backupTask = Task {
@@ -773,9 +814,11 @@ class BackupViewModel {
 
     private func resetSpeedTracker() {
         lastProgressDate = nil
+        progress.itemNumber = nil
+        progress.itemCount = nil
         lastCopiedBytes = 0
         progress.speedMBps = 0
-        progress.estimatedTimeRemaining = nil
+        progress.lastActivity = Date()
         progress.writtenFiles = nil
         progress.verifiedFiles = nil
         progress.publishedFiles = nil
@@ -789,25 +832,29 @@ class BackupViewModel {
     }
 
     private func handleTransferStatus(_ status: BackupTransferStatus) {
+        progress.lastActivity = Date()
+        if status.phase == .preparing && status.fileName == "Nouvelle tentative après vérification" {
+            resetSpeedTracker()
+            progress.work.jobFraction = 0
+        }
         switch status.phase {
         case .preparing: progress.operationStatus = "Préparation"
-        case .comparing: progress.operationStatus = "Analyse"
+        case .comparing: progress.operationStatus = "Comparaison"
         case .copying: progress.operationStatus = "Copie"
         case .verifying: progress.operationStatus = "Vérification"
-        case .finalizing: progress.operationStatus = "Publication en cours"
-        case .published: progress.operationStatus = "Archive publiée"
+        case .finalizing: progress.operationStatus = "Contrôle final"
+        case .published: progress.operationStatus = "Copie disponible"
         }
         if let value = status.writtenFiles { progress.writtenFiles = value }
         if let value = status.verifiedFiles { progress.verifiedFiles = value }
         if let value = status.publishedFiles {
             progress.publishedFiles = value
             progress.currentFileProgress = 1
+            progress.work.jobFraction = 1
         }
-        if status.phase != .copying {
-            progress.speedMBps = 0
-            progress.estimatedTimeRemaining = nil
-            lastProgressDate = nil
-        }
+
+        progress.itemNumber = status.itemNumber
+        progress.itemCount = status.itemCount
         progress.currentFileName = status.fileName
         progress.currentFileProcessedBytes = status.processedBytes
         progress.currentFileTotalBytes = status.totalBytes
@@ -817,12 +864,12 @@ class BackupViewModel {
         progress.copiedBytes = max(progress.copiedBytes, copied)
         progress.totalBytes = total
         progress.currentFileProgress = total > 0 ? min(1, Double(progress.copiedBytes) / Double(total)) : (progress.publishedFiles == nil ? 0 : 1)
-        guard progress.operationStatus == "Copie" else { return }
+        progress.lastActivity = Date()
+        progress.work.jobFraction = progress.publishedFiles == nil ? min(0.999, progress.currentFileProgress) : 1
         let now = Date()
         if let last = lastProgressDate, now.timeIntervalSince(last) >= 1 {
             let speed = max(0, Double(copied - lastCopiedBytes) / now.timeIntervalSince(last) / 1_048_576)
             progress.speedMBps = speed
-            progress.estimatedTimeRemaining = speed > 0 ? Double(max(0, total - copied)) / 1_048_576 / speed : nil
             lastProgressDate = now
             lastCopiedBytes = copied
         } else if lastProgressDate == nil {
@@ -840,8 +887,6 @@ class BackupViewModel {
     ) async throws -> [String] {
         transferGeneration = UUID()
         let generation = transferGeneration
-        resetSpeedTracker()
-
         let statusCallback: @Sendable (BackupTransferStatus) -> Void = { [weak self] status in
             Task { @MainActor in
                 guard let self, self.transferGeneration == generation, self.progress.isRunning else { return }
@@ -880,6 +925,13 @@ class BackupViewModel {
                 progressCallback: progressCallback
             )
         case .replace:
+            let reserveInPlace: Bool
+            if case .absent = expected, try BackupFileIdentity.read(sourceURL).isDirectory {
+                let anchor = try BackupDestinationGuard(source: sourceURL, destination: destinationURL).anchor
+                reserveInPlace = try BackupVolume.usesPortablePublication(at: anchor)
+            } else {
+                reserveInPlace = false
+            }
             _ = try await fileManagerService.copyItemAndVerify(
                 from: sourceURL,
                 to: destinationURL,
@@ -888,7 +940,8 @@ class BackupViewModel {
                 statusCallback: statusCallback,
                 warningCallback: warningCallback,
                 metricsCallback: metricsCallback,
-                ioBytesPerSecond: activeIOLimit, expected: expected,
+                ioBytesPerSecond: activeIOLimit, expected: expected, reserveInPlace: reserveInPlace,
+                rereadContent: config.deleteOriginalProject,
                 progressCallback: progressCallback
             )
         case .skip:
@@ -911,19 +964,37 @@ extension BackupViewModel {
         try Task.checkCancellation()
         if case .absent = expected { return .replace }
         try Task.checkCancellation()
-        progress.operationStatus = "Choix de la sauvegarde"
-        collisionMessage = "« \(itemName) » existe déjà sur la destination.\n\nSource : \(sourceURL.path)\nDestination : \(destURL.path)\n\nCompléter ajoute les manquants et remplace les fichiers différents, sans supprimer les fichiers supplémentaires. Le contenu est vérifié. Remplacer prépare et vérifie une nouvelle copie avant de remplacer l’ancienne. Ignorer ne vérifie pas cette sauvegarde."
-        return await withCheckedContinuation { continuation in
-            collisionResolutionContinuation = continuation
-            showCollisionDialog = true
+        if let action = CollisionResolution(rawValue: collisionPolicy.rawValue) { return action }
+        progress.operationStatus = "En attente de votre choix"
+        progress.work.setWaiting(true)
+        defer { progress.work.setWaiting(progress.isPaused); collisionAlert = nil }
+        let alert = NSAlert()
+        collisionAlert = alert
+        alert.messageText = "Une copie de « " + destURL.lastPathComponent + " » existe déjà."
+        let volume = (try? destURL.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? destURL.deletingLastPathComponent().lastPathComponent
+        alert.informativeText = "Destination : " + volume + " · " + itemName
+            + "\n\nCompléter conserve les fichiers supplémentaires. Remplacer les retire. Ignorer passe à la copie suivante."
+        alert.addButton(withTitle: "Compléter")
+        let replace = alert.addButton(withTitle: "Remplacer")
+        replace.hasDestructiveAction = true
+        alert.addButton(withTitle: "Ignorer")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Se souvenir de mon choix pour les prochaines sauvegardes"
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain }) {
+            response = await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+        } else { response = alert.runModal() }
+        try Task.checkCancellation()
+        let chosen: CollisionResolution
+        switch response {
+        case .alertFirstButtonReturn: chosen = .merge
+        case .alertSecondButtonReturn: chosen = .replace
+        case .alertThirdButtonReturn: chosen = .skip
+        default: throw CancellationError()
         }
-    }
-
-    func resolveCollision(_ resolution: CollisionResolution) {
-        self.showCollisionDialog = false
-        if let continuation = self.collisionResolutionContinuation {
-            self.collisionResolutionContinuation = nil
-            continuation.resume(returning: resolution)
-        }
+        if alert.suppressionButton?.state == .on, let policy = CollisionPolicy(rawValue: chosen.rawValue) { collisionPolicy = policy }
+        return chosen
     }
 }

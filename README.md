@@ -1,10 +1,10 @@
-BackupVideo 1.4.0 pour macOS
+BackupVideo 1.4.4 pour macOS
 
 BackupVideo archive des projets vidéo dans des dossiers consultables depuis le Finder. Le plan indique les copies, les destinations et les exclusions de chaque projet. Le réglage de débit doux est actif à la première utilisation. Une préférence déjà enregistrée garde sa valeur.
 
 Installer BackupVideo
 
-[Télécharger le DMG macOS depuis GitHub Releases](https://github.com/ArnaudGct/BackupVideo/releases/latest). Ouvrir le DMG puis déplacer BackupVideo dans Applications. La version stable 1.4.0 contient les exécutables Apple Silicon et Intel pour macOS 14 ou ultérieur. Elle porte une signature locale ad hoc. Elle n’est pas notarisée par Apple.
+[Télécharger le DMG macOS depuis GitHub Releases](https://github.com/ArnaudGct/BackupVideo/releases/latest). Ouvrir le DMG puis déplacer BackupVideo dans Applications. La version stable 1.4.4 contient les exécutables Apple Silicon et Intel pour macOS 14 ou ultérieur. Elle porte une signature locale ad hoc. Elle n’est pas notarisée par Apple.
 
 Dans Préparation, la case de l’en-tête sélectionne ou désélectionne tous les montages. Un tiret indique une sélection partielle. Les cases de chaque ligne choisissent les projets à copier. Cliquer sur le nom d’un montage ouvre directement ses paramètres. Sélectionner un dossier pour modifier ses destinations, puis enregistrer. L’annulation conserve le plan précédent. Le transfert s’ouvre au lancement. Archives conserve le dernier rapport de la session et permet de révéler le dossier dans le Finder, de relire la destination ou d’emporter son manifeste.
 
@@ -44,6 +44,28 @@ Tests et distribution
 
 Les commandes « bash Tests/run_reliability.sh » et « bash Tests/run_preferences_regression.sh » utilisent des données synthétiques. Un environnement Xcode équipé de Swift Testing ou XCTest dispose aussi de la cible de tests SwiftPM. La commande « ./build_and_run.sh » produit un bundle de développement dans un dossier temporaire neuf et le lance. L’option --no-open effectue uniquement la compilation.
 
-Une révision Git propre et le fichier VERSION déterminent le paquet. « ./release.sh --local » construit un ZIP universel pour les essais internes, signé ad hoc. Pour reproduire le DMG 1.4.0 signé localement, utiliser « ./release.sh --stable-local » sur le tag v1.4.0. « ./release.sh --public » exige le tag vVERSION, une identité DEVELOPER_ID_APPLICATION et un profil NOTARY_PROFILE du trousseau. Il signe, soumet à Apple, agrafe le ticket et contrôle le DMG monté. Une sortie existante est conservée.
+Une révision Git propre et le fichier VERSION déterminent le paquet. « ./release.sh --local » construit un ZIP universel pour les essais internes, signé ad hoc. Pour reproduire le DMG 1.4.4 signé localement, utiliser « ./release.sh --stable-local » sur le tag v1.4.4. « ./release.sh --public » exige le tag vVERSION, une identité DEVELOPER_ID_APPLICATION et un profil NOTARY_PROFILE du trousseau. Il signe, soumet à Apple, agrafe le ticket et contrôle le DMG monté. Une sortie existante est conservée.
 
 L’exécutable du bundle accepte aussi --verify-archive ARCHIVE [MANIFESTE]. Code de sortie 0 pour un contrôle complet, 2 pour un contrôle avec réserves ou exclusions, 1 pour un échec et 64 pour des arguments invalides.
+
+## Pilote de la sauvegarde finale depuis Notion
+
+Le bouton **Backuper la vidéo** fige la valeur de **Version finale** (V1 à V5) dans **Version de sauvegarde demandée**. La demande pilote est lue uniquement sur la fiche de recette. Le JSON fourni à `bash Scripts/run-final-backup-pilot.sh DEMANDE.json [SUIVI.json]` contient le dossier du projet fictif, le client, le nom du projet, la version figée, les trois noms de dossiers, les destinations et l’identité de chaque volume. Le pilote accepte uniquement des chemins de recette identifiés. Quand aucun fichier de suivi n’est passé, l’onglet **Transfert** de la version de développement lit l’état enregistré dans le support applicatif.
+
+Le pilote exige un seul rendu correspondant, le place dans Def, copie les rendus définitifs en premier, puis archive le projet entier à l’exception des dossiers Rendus et Rushs. Il réutilise la vérification de BackupVideo et refuse une destination existante différente. Conserver les originaux tant que le remontage depuis l’archive, sans les rushs exclus, n’a pas été vérifié.
+
+Sur exFAT et SMB, le pilote réserve le nom de la nouvelle archive par création exclusive du dossier. Il synchronise et relit les fichiers avant de publier le manifeste. Le dossier est visible pendant le transfert. Le vérificateur refuse une copie dont le journal montre une interruption. Après reconnexion, une nouvelle demande identique reprend les copies déjà validées. Si le journal identifie le dossier partiel, celui-ci est conservé dans le dossier de suivi et la copie interrompue repart du début. Si son identité est incertaine, le pilote s’arrête. Les différences de métadonnées sont signalées dans le manifeste.
+
+La recette depuis Notion a validé deux copies de la V4, sur le SATA SSD exFAT et sur TrueNAS. L’archive projet a été restaurée et exportée dans After Effects avec le dossier de travail indisponible. Les 48 images de l’export correspondent à la référence. Le rejeu de la même demande a vérifié les copies existantes.
+
+Une seconde recette a utilisé 24 Gio de données fictives et une session SMB dédiée. La session a été démontée de force pendant l’écriture. Après remontage, le pilote a conservé la copie partielle et relancé la copie du projet. Les trois empreintes correspondent aux sources, avec sept réserves de métadonnées sur TrueNAS. Les fichiers After Effects restaurés ont reproduit les 48 images de référence.
+
+## Sauvegarde des projets depuis Notion
+
+**Backuper la vidéo** fige la version finale et la date du clic dans la même propriété. L’agent macOS lit les nouvelles demandes au démarrage de la session et toutes les minutes. Il réutilise la connexion sécurisée existante au serveur du portail pour lire Notion. Le fichier privé `Configuration.json` de l’agent indique le nom du service Docker Swarm du portail dans `dockerService`. Le portail fournit la base des projets via `PORTAL_NOTION_PROJECTS`, ou l’agent la précise dans le champ facultatif `notionProjects` de sa configuration. Il n’écrit pas dans Notion.
+
+Le lien Notion–CreateVideo doit identifier un seul dossier dans les sources de BackupVideo. L’agent lit les destinations globales enregistrées dans BackupVideo au moment de la demande et vérifie l’identité de chaque volume. Il classe le rendu sélectionné dans Def, copie les rendus définitifs et archive le projet sans les dossiers Rendus et Rushs. Il conserve le dossier de travail. Un autre projet déjà relié au même dossier ou une sauvegarde différente à la destination interrompent la demande. Les cas en attente sont rejoués avec un délai progressif. Les demandes antérieures à l’activation et celles déjà vérifiées sont ignorées.
+
+Pour une nouvelle copie Notion, le moteur synchronise les fichiers et contrôle les tailles sans relire leur contenu sur la destination. Le manifeste conserve les empreintes calculées pendant l’écriture et indique que les fichiers n’ont pas été relus. « Vérifier une archive » peut faire cette relecture sur demande. Lors d’une reprise, le moteur peut relire une copie existante pour déterminer si elle correspond à la demande. Le classement du rendu dans Def sur le même volume ne nécessite pas de copie temporaire du rendu.
+
+L’état détaillé du dernier transfert est dans `~/Library/Application Support/BackupVideo/Pilote sauvegarde finale.json`. L’agent `fr.arnaudgct.backupvideo.notion` garde les demandes et le journal dans `~/Library/Application Support/BackupVideo/Sauvegarde Notion`. Le contrôle `backup-finale --check-config` lit les réglages et vérifie les volumes sans copier de projet.

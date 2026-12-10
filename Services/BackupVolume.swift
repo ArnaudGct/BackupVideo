@@ -2,6 +2,17 @@ import Foundation
 import Darwin
 
 enum BackupVolume {
+    static func usesPortablePublication(at url: URL) throws -> Bool {
+        let volume = try url.resourceValues(forKeys: [.volumeIsLocalKey])
+        if volume.volumeIsLocal == false { return true }
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else { throw BackupEngineError.unavailable(url) }
+        let fileSystem = withUnsafeBytes(of: &info.f_fstypename) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return ["exfat", "msdos", "msdosfs"].contains(fileSystem)
+    }
+
     static func identity(at url: URL) throws -> String {
         let values = try url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeURLForRemountingKey, .volumeIsLocalKey])
         if values.volumeIsLocal == false, let remote = values.volumeURLForRemounting,
